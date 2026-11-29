@@ -20,7 +20,7 @@ var (
 )
 
 func TestServer(t *testing.T) {
-	server := httptest.NewServer(router.NewRouter(storage.New[string, []byte](), storage.New[string, []byte]()))
+	server := httptest.NewServer(router.NewRouter(storage.New[string, []byte](), storage.New[string, []byte](), nil))
 	defer server.Close()
 
 	gaugeTestVal := float64(99.9)

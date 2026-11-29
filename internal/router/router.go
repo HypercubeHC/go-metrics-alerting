@@ -8,7 +8,7 @@ import (
 	"github.com/HypercubeHC/go-metrics-alerting.git/internal/handler"
 )
 
-func NewRouter(gaugeStorage, counterStorage handler.Repository) http.Handler {
+func NewRouter(gaugeStorage, counterStorage handler.Repository, db handler.Pinger) http.Handler {
 	router := chi.NewRouter()
 
 	router.Route("/", func(router chi.Router) {
@@ -27,6 +27,7 @@ func NewRouter(gaugeStorage, counterStorage handler.Repository) http.Handler {
 		})
 		router.Post("/", handler.FailPostHandler())
 		router.Get("/", handler.GetAllMetricsHandler(gaugeStorage, counterStorage))
+		router.Get("/ping", handler.PingDatabaseGetHandler(db))
 	})
 
 	return router

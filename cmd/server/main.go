@@ -18,11 +18,14 @@ func main() {
 
 	gaugeStorage, counterStorage, saver := server.SetupStorages(conf, sugar)
 
+	db, closeDB := server.OpenDatabase(conf.DatabaseDSN, sugar)
+	defer closeDB()
+
 	serverHTTP := &http.Server{
 		Addr: conf.URL,
 		Handler: middleware.LogMiddleware(sugar)(
 			middleware.CompressMiddleware(
-				router.NewRouter(gaugeStorage, counterStorage),
+				router.NewRouter(gaugeStorage, counterStorage, db),
 			),
 		),
 	}
