@@ -1,13 +1,16 @@
 package agent
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -31,6 +34,13 @@ func TestSenderTestSuite(t *testing.T) {
 
 func (s *SenderTestSuite) SetupTest() {
 	s.client = resty.New()
+}
+
+func shortenRetryIntervals(t *testing.T) {
+	t.Helper()
+	original := retryIntervals
+	retryIntervals = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+	t.Cleanup(func() { retryIntervals = original })
 }
 
 func createTestServer(collected *[][]model.Metric, contentType *string, requests *int, mx *sync.Mutex) *httptest.Server {
@@ -121,7 +131,11 @@ func (s *SenderTestSuite) TestSendBatchWithEmptyBatch() {
 
 func (s *SenderTestSuite) TestCounterNotResetIfRequestFailed() {
 	t := s.T()
+	shortenRetryIntervals(t)
+
+	var requests int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer server.Close()
@@ -130,7 +144,68 @@ func (s *SenderTestSuite) TestCounterNotResetIfRequestFailed() {
 	storages[counter].Set("PollCount", storage.CounterToBytes(4))
 
 	require.Error(t, sendBatch(context.Background(), server.URL, storages, s.client))
+	assert.Equal(t, 4, requests)
 	counter, ok := storages[counter].Get("PollCount")
 	assert.True(t, ok)
 	assert.Equal(t, storage.Counter(4), storage.BytesToCounter(counter))
+}
+
+func createUnstableServer(failures int, backend *httptest.Server, attempts *int) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		*attempts++
+		if *attempts <= failures {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		request, _ := http.NewRequest(r.Method, backend.URL, bytes.NewReader(body))
+		request.Header = r.Header
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		defer response.Body.Close()
+		w.Header().Set("Content-Type", response.Header.Get("Content-Type"))
+		w.WriteHeader(response.StatusCode)
+		_, _ = io.Copy(w, response.Body)
+	}))
+}
+
+func (s *SenderTestSuite) TestSuccessRetryAfterServerRecovers() {
+	t := s.T()
+	shortenRetryIntervals(t)
+
+	var attempts int
+	var collected [][]model.Metric
+	var contentType string
+	var requests int
+	var mx sync.Mutex
+
+	testServer := createTestServer(&collected, &contentType, &requests, &mx)
+	defer testServer.Close()
+
+	unstableTestServer := createUnstableServer(2, testServer, &attempts)
+	defer unstableTestServer.Close()
+
+	storages := createStorages()
+	storages[gauge].Set("Alloc", storage.GaugeToBytes(1.1))
+	storages[counter].Set("PollCount", storage.CounterToBytes(5))
+
+	require.NoError(t, sendBatch(context.Background(), unstableTestServer.URL, storages, s.client))
+	assert.Equal(t, 3, attempts)
+
+	mx.Lock()
+	require.Len(t, collected, 1)
+	require.Len(t, collected[0], 2)
+	assert.Equal(t, "Alloc", collected[0][0].ID)
+	assert.Equal(t, "PollCount", collected[0][1].ID)
+	mx.Unlock()
+
+	gauge, ok := storages[gauge].Get("Alloc")
+	require.True(t, ok)
+	counter, ok := storages[counter].Get("PollCount")
+	require.True(t, ok)
+	assert.Equal(t, storage.Gauge(1.1), storage.BytesToGauge(gauge))
+	assert.Equal(t, storage.Counter(0), storage.BytesToCounter(counter))
 }

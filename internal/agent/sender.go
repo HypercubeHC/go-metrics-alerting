@@ -16,7 +16,8 @@ import (
 )
 
 var (
-	jsonHeader = "application/json"
+	jsonHeader     = "application/json"
+	retryIntervals = []time.Duration{time.Second, 3 * time.Second, 5 * time.Second}
 )
 
 func sendBatch(ctx context.Context, url string, storages map[string]*storage.MemStorage[string, []byte], client *resty.Client) error {
@@ -24,7 +25,19 @@ func sendBatch(ctx context.Context, url string, storages map[string]*storage.Mem
 	if len(batch) == 0 {
 		return nil
 	}
-	if err := postMetrics(url, batch, client); err != nil {
+	err := postMetrics(url, batch, client)
+	for _, interval := range retryIntervals {
+		if err == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(interval):
+		}
+		err = postMetrics(url, batch, client)
+	}
+	if err != nil {
 		return err
 	}
 	storages[counter].Set("PollCount", storage.CounterToBytes(storage.Counter(0)))

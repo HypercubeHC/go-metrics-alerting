@@ -18,7 +18,12 @@ func NewPostgresStorage(db *sql.DB, mtype string, sugar *zap.SugaredLogger) *Pos
 }
 
 func (ps *PostgresStorage) Get(name string) ([]byte, bool) {
-	val, err := ps.selectValue(ps.db, name)
+	var val []byte
+	err := retryOnConnectionError(func() error {
+		var err error
+		val, err = ps.selectValue(ps.db, name)
+		return err
+	})
 	if err != nil {
 		ps.sugar.Errorf("Error with SELECT query for get %s: %v", name, err)
 		return nil, false
@@ -27,53 +32,40 @@ func (ps *PostgresStorage) Get(name string) ([]byte, bool) {
 }
 
 func (ps *PostgresStorage) Set(name string, val []byte) {
-	if err := ps.upsert(ps.db, name, val); err != nil {
+	err := retryOnConnectionError(func() error { return ps.upsert(ps.db, name, val) })
+	if err != nil {
 		ps.sugar.Errorf("Error with INSERT INTO query for set %s: %v", name, err)
 	}
 }
 
 func (ps *PostgresStorage) Update(name string, fn func(prev []byte) []byte) {
-	transaction, err := ps.db.Begin()
+	err := retryOnConnectionError(func() error { return ps.updateOnce(name, fn) })
 	if err != nil {
-		ps.sugar.Errorf("Error with transaction for update %s: %v", name, err)
-		return
-	}
-	defer transaction.Rollback()
-
-	prev, err := ps.selectForUpdate(transaction, name)
-	if err != nil {
-		ps.sugar.Errorf("Error with query for update %s: %v", name, err)
-		return
-	}
-
-	if err := ps.upsert(transaction, name, fn(prev)); err != nil {
-		ps.sugar.Errorf("Error with execution transaction for update %s: %v", name, err)
-		return
-	}
-	if err := transaction.Commit(); err != nil {
-		ps.sugar.Errorf("Error with commit transaction for update %s: %v", name, err)
+		ps.sugar.Errorf("Error with update %s: %v", name, err)
 	}
 }
 
 func (ps *PostgresStorage) Keys() []string {
 	var keys []string
-	rows, err := ps.db.Query(`SELECT id FROM metrics WHERE mtype = $1`, ps.mtype)
-	if err != nil {
-		ps.sugar.Errorf("Postgres Keys: %v", err)
-		return nil
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			ps.sugar.Errorf("Error with row scan: %v", err)
-			return keys
+	err := retryOnConnectionError(func() error {
+		rows, err := ps.db.Query(`SELECT id FROM metrics WHERE mtype = $1`, ps.mtype)
+		if err != nil {
+			return err
 		}
-		keys = append(keys, name)
-	}
-	if err := rows.Err(); err != nil {
-		ps.sugar.Errorf("Error with rows iteration: %v", err)
+		defer rows.Close()
+
+		keys = nil
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				return err
+			}
+			keys = append(keys, name)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		ps.sugar.Errorf("Error with query for get keys: %v", err)
 	}
 	return keys
 }
@@ -105,14 +97,21 @@ func (ps *PostgresStorage) Iter(ctx context.Context, fn func(name string, val []
 
 func (ps *PostgresStorage) Size() int {
 	var size int
-	if err := ps.db.QueryRow(`SELECT count(*) FROM metrics WHERE mtype = $1`, ps.mtype).Scan(&size); err != nil {
-		ps.sugar.Errorf("Postgres Size: %v", err)
+	err := retryOnConnectionError(func() error {
+		return ps.db.QueryRow(`SELECT count(*) FROM metrics WHERE mtype = $1`, ps.mtype).Scan(&size)
+	})
+	if err != nil {
+		ps.sugar.Errorf("Error with query for get size: %v", err)
 	}
 	return size
 }
 
 func (ps *PostgresStorage) Delete(name string) {
-	if _, err := ps.db.Exec(`DELETE FROM metrics WHERE id = $1 AND mtype = $2`, name, ps.mtype); err != nil {
-		ps.sugar.Errorf("Postgres Delete %s: %v", name, err)
+	err := retryOnConnectionError(func() error {
+		_, err := ps.db.Exec(`DELETE FROM metrics WHERE id = $1 AND mtype = $2`, name, ps.mtype)
+		return err
+	})
+	if err != nil {
+		ps.sugar.Errorf("Error with query for delete %s: %v", name, err)
 	}
 }

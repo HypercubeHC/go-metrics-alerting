@@ -2,11 +2,20 @@ package server
 
 import (
 	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"io"
+	"net"
+	"time"
+
+	"github.com/jackc/pgerrcode"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/HypercubeHC/go-metrics-alerting.git/internal/handler"
 	"github.com/HypercubeHC/go-metrics-alerting.git/internal/storage"
 )
+
+var retryIntervals = []time.Duration{time.Second, 3 * time.Second, 5 * time.Second}
 
 type execer interface {
 	Exec(query string, args ...any) (sql.Result, error)
@@ -71,4 +80,48 @@ func (ps *PostgresStorage) selectForUpdate(transaction *sql.Tx, name string) ([]
 		return nil, err
 	}
 	return ps.encode(value, delta), nil
+}
+
+func (ps *PostgresStorage) updateOnce(name string, fn func(prev []byte) []byte) error {
+	transaction, err := ps.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer transaction.Rollback()
+
+	prev, err := ps.selectForUpdate(transaction, name)
+	if err != nil {
+		return err
+	}
+	if err := ps.upsert(transaction, name, fn(prev)); err != nil {
+		return err
+	}
+	return transaction.Commit()
+}
+
+func isRetriableDBError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgerrcode.IsConnectionException(pgErr.Code)
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) ||
+		errors.Is(err, driver.ErrBadConn) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+func retryOnConnectionError(op func() error) error {
+	err := op()
+	for _, interval := range retryIntervals {
+		if !isRetriableDBError(err) {
+			return err
+		}
+		time.Sleep(interval)
+		err = op()
+	}
+	return err
 }
