@@ -16,10 +16,10 @@ func main() {
 	logger, sugar := server.NewLogger()
 	defer logger.Sync()
 
-	gaugeStorage, counterStorage, saver := server.SetupStorages(conf, sugar)
-
 	db, closeDB := server.OpenDatabase(conf.DatabaseDSN, sugar)
 	defer closeDB()
+
+	gaugeStorage, counterStorage, saver := server.SetupStorages(conf, sugar, db)
 
 	serverHTTP := &http.Server{
 		Addr: conf.URL,

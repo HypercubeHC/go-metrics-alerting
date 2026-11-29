@@ -16,7 +16,7 @@ import (
 
 func TestSetupStoragesWithoutFile(t *testing.T) {
 	testConfig := &config.ServerConfig{FileStoragePath: ""}
-	gaugeStorage, counterStorage, saver := SetupStorages(testConfig, testSugar())
+	gaugeStorage, counterStorage, saver := SetupStorages(testConfig, testSugar(), nil)
 
 	assert.Nil(t, saver)
 	gaugeStorage.Set("Alloc", storage.GaugeToBytes(storage.Gauge(0.3)))
@@ -53,7 +53,7 @@ func TestSetupStoragesRestoreAndSyncSave(t *testing.T) {
 	gaugeStorage.Set("Alloc", storage.GaugeToBytes(storage.Gauge(2.21)))
 	require.NoError(t, NewFileSaver(testFilePath, gaugeStorage, counterStorage).Save())
 
-	gaugeRestoredStorage, counterRestoredStorage, saver := SetupStorages(testConfig, testSugar())
+	gaugeRestoredStorage, counterRestoredStorage, saver := SetupStorages(testConfig, testSugar(), nil)
 	require.NotNil(t, saver)
 
 	gaugeBytes, ok := gaugeRestoredStorage.Get("Alloc")

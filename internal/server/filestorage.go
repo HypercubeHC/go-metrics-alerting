@@ -1,6 +1,8 @@
 package server
 
 import (
+	"database/sql"
+
 	"go.uber.org/zap"
 
 	"github.com/HypercubeHC/go-metrics-alerting.git/internal/config"
@@ -27,7 +29,15 @@ func (fs *FileStorage) Update(name string, fn func(prev []byte) []byte) {
 	fs.onWrite()
 }
 
-func SetupStorages(conf *config.ServerConfig, sugar *zap.SugaredLogger) (gauge, counter handler.Repository, saver *FileSaver) {
+func SetupStorages(conf *config.ServerConfig, sugar *zap.SugaredLogger, db *sql.DB) (gauge, counter handler.Repository, saver *FileSaver) {
+	if db != nil {
+		if err := RunMigrations(db); err != nil {
+			sugar.Errorf("Failed to run migrations. Back to file storage: %v", err)
+		} else {
+			return NewPostgresStorage(db, handler.GaugeType, sugar), NewPostgresStorage(db, handler.CounterType, sugar), nil
+		}
+	}
+
 	gaugeStorage, counterStorage := storage.New[string, []byte](), storage.New[string, []byte]()
 	gauge, counter = gaugeStorage, counterStorage
 
