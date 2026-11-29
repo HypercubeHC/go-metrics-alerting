@@ -57,6 +57,86 @@ func doJSONRequest(t *testing.T, handler http.Handler, method, url, body string)
 	return recorder
 }
 
+func (s *HandlerTestSuite) TestMetricsBatchUpdatePostHandlerGauge() {
+	t := s.T()
+
+	testBatch := `[{"id":"Alloc","type":"gauge","value":1.5},{"id":"PollCount","type":"counter","delta":3}]`
+	testTestBatch := `[{"id":"Alloc","type":"gauge","value":3.5},{"id":"PollCount","type":"counter","delta":3}]`
+	require.Equal(t, http.StatusOK, doJSONRequest(t, s.router, http.MethodPost, "/updates/", testBatch).Code)
+	require.Equal(t, http.StatusOK, doJSONRequest(t, s.router, http.MethodPost, "/updates/", testTestBatch).Code)
+
+	var gaugeMetric model.Metric
+	recorderGauge := doJSONRequest(t, s.router, http.MethodPost, "/value", `{"id":"Alloc","type":"gauge"}`)
+	require.Equal(t, http.StatusOK, recorderGauge.Code)
+	require.NoError(t, json.Unmarshal(recorderGauge.Body.Bytes(), &gaugeMetric))
+	require.NotNil(t, gaugeMetric.Value)
+	assert.Equal(t, float64(3.5), *gaugeMetric.Value)
+}
+
+func (s *HandlerTestSuite) TestMetricsBatchUpdatePostHandlerCounter() {
+	t := s.T()
+
+	testBatch := `[{"id":"Alloc","type":"gauge","value":1.5},{"id":"PollCount","type":"counter","delta":3}]`
+	testTestBatch := `[{"id":"Alloc","type":"gauge","value":3.5},{"id":"PollCount","type":"counter","delta":3}]`
+	require.Equal(t, http.StatusOK, doJSONRequest(t, s.router, http.MethodPost, "/updates/", testBatch).Code)
+	require.Equal(t, http.StatusOK, doJSONRequest(t, s.router, http.MethodPost, "/updates/", testTestBatch).Code)
+
+	var counterMetric model.Metric
+	recorderCounter := doJSONRequest(t, s.router, http.MethodPost, "/value", `{"id":"PollCount","type":"counter"}`)
+	require.Equal(t, http.StatusOK, recorderCounter.Code)
+	require.NoError(t, json.Unmarshal(recorderCounter.Body.Bytes(), &counterMetric))
+	require.NotNil(t, counterMetric.Delta)
+	assert.Equal(t, int64(6), *counterMetric.Delta)
+}
+
+func (s *HandlerTestSuite) TestMetricsBatchUpdatePostHandlerEmptyBatch() {
+	t := s.T()
+	assert.Equal(t, http.StatusOK, doJSONRequest(t, s.router, http.MethodPost, "/updates/", `[]`).Code)
+}
+
+func (s *HandlerTestSuite) TestMetricsBatchUpdatePostHandlerUnknowMetric() {
+	t := s.T()
+	assert.Equal(t, http.StatusNotFound, doJSONRequest(t, s.router, http.MethodPost, "/value", `{"id":"Sys","type":"gauge"}`).Code)
+}
+
+func (s *HandlerTestSuite) TestMetricsBatchUpdatePostHandlerInvalidBatches() {
+	t := s.T()
+	badBatches := []struct {
+		name        string
+		requestBody string
+	}{
+		{
+			name:        "invalid json",
+			requestBody: `[{"id":`,
+		},
+		{
+			name:        "unknown type",
+			requestBody: `[{"id":"Alloc","type":"test","value":1.5}]`,
+		},
+		{
+			name:        "gauge without value",
+			requestBody: `[{"id":"Alloc","type":"gauge"}]`,
+		},
+		{
+			name:        "counter without delta",
+			requestBody: `[{"id":"PollCount","type":"counter"}]`,
+		},
+		{
+			name:        "empty id",
+			requestBody: `[{"id":"","type":"gauge","value":1.5}]`,
+		},
+		{
+			name:        "one bad metric invalidates whole batch",
+			requestBody: `[{"id":"Sys","type":"gauge","value":1.5},{"id":"Alloc","type":"test"}]`,
+		},
+	}
+	for _, test := range badBatches {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, http.StatusBadRequest, doJSONRequest(t, s.router, http.MethodPost, "/updates/", test.requestBody).Code)
+		})
+	}
+}
+
 func (s *HandlerTestSuite) TestValuePostHandler() {
 	t := s.T()
 	gaugePostStatusCode := doJSONRequest(t, s.router, http.MethodPost, "/update", `{"id":"Alloc","type":"gauge","value":1.5}`).Code

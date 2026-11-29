@@ -127,6 +127,50 @@ func UpdatePostHandler(gaugeStorage Repository, counterStorage Repository) func(
 	}
 }
 
+func MetricsBatchUpdatePostHandler(gaugeStorage Repository, counterStorage Repository) func(http.ResponseWriter, *http.Request) {
+	return func(responseWriter http.ResponseWriter, request *http.Request) {
+		responseWriter.Header().Set("Content-Type", jsonHeader)
+
+		if request.Body == nil {
+			responseWriter.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var metrics []model.Metric
+		if err := json.NewDecoder(request.Body).Decode(&metrics); err != nil {
+			responseWriter.WriteHeader(http.StatusBadRequest)
+			return
+		}
+
+		for _, metric := range metrics {
+			valid := metric.ID != "" &&
+				(metric.MType == GaugeType && metric.Value != nil ||
+					metric.MType == CounterType && metric.Delta != nil)
+			if !valid {
+				responseWriter.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		}
+
+		for i, metric := range metrics {
+			switch metric.MType {
+			case GaugeType:
+				gaugeStorage.Set(metric.ID, storage.GaugeToBytes(storage.Gauge(*metric.Value)))
+			case CounterType:
+				sum, overflow := addCounter(counterStorage, metric.ID, storage.Counter(*metric.Delta))
+				if overflow {
+					responseWriter.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				sumInt := int64(sum)
+				metrics[i].Delta = &sumInt
+			}
+		}
+
+		responseWriter.WriteHeader(http.StatusOK)
+		json.NewEncoder(responseWriter).Encode(metrics)
+	}
+}
+
 // gauge handlers
 
 func GaugePostHandler(gaugeStorage Repository) func(http.ResponseWriter, *http.Request) {

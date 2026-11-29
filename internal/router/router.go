@@ -19,6 +19,10 @@ func NewRouter(gaugeStorage, counterStorage handler.Repository, db handler.Pinge
 			router.Post("/counter/{name}/{value}", handler.CounterPostHandler(counterStorage))
 			router.Post("/{another_type}/{name}/{value}", handler.FailPostHandler())
 		})
+		router.Post("/updates", handler.MetricsBatchUpdatePostHandler(gaugeStorage, counterStorage))
+		router.Route("/updates", func(router chi.Router) {
+			router.Post("/", handler.MetricsBatchUpdatePostHandler(gaugeStorage, counterStorage))
+		})
 		router.Post("/value", handler.ValuePostHandler(gaugeStorage, counterStorage))
 		router.Route("/value", func(router chi.Router) {
 			router.Post("/", handler.ValuePostHandler(gaugeStorage, counterStorage))
