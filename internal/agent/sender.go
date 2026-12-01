@@ -19,7 +19,7 @@ import (
 var (
 	jsonHeader          = "application/json"
 	retryIntervals      = []time.Duration{time.Second, 3 * time.Second, 5 * time.Second}
-	errUnexpectedStatus = errors.New("Unexpected response from server")
+	errUnexpectedStatus = errors.New("unexpected response from server")
 )
 
 func sendBatch(ctx context.Context, url string, storages map[string]*storage.MemStorage[string, []byte], client *resty.Client) error {
@@ -112,8 +112,6 @@ func retryablePost(ctx context.Context, url string, batch []model.Metric, client
 		if !isRetriablePostError(err) {
 			break
 		}
-		// фиксируем каждый повтор: всплеск transient-ошибок с самовосстановлением
-		// иначе был бы невидим в логах
 		fmt.Printf("Retriable send error, retry %d/%d in %s: %s\n", attempt+1, len(retryIntervals), interval, err)
 		select {
 		case <-ctx.Done():
