@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -16,8 +17,9 @@ import (
 )
 
 var (
-	jsonHeader     = "application/json"
-	retryIntervals = []time.Duration{time.Second, 3 * time.Second, 5 * time.Second}
+	jsonHeader          = "application/json"
+	retryIntervals      = []time.Duration{time.Second, 3 * time.Second, 5 * time.Second}
+	errUnexpectedStatus = errors.New("Unexpected response from server")
 )
 
 func sendBatch(ctx context.Context, url string, storages map[string]*storage.MemStorage[string, []byte], client *resty.Client) error {
@@ -25,19 +27,7 @@ func sendBatch(ctx context.Context, url string, storages map[string]*storage.Mem
 	if len(batch) == 0 {
 		return nil
 	}
-	err := postMetrics(url, batch, client)
-	for _, interval := range retryIntervals {
-		if err == nil {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(interval):
-		}
-		err = postMetrics(url, batch, client)
-	}
-	if err != nil {
+	if err := retryablePost(ctx, url, batch, client); err != nil {
 		return err
 	}
 	storages[counter].Set("PollCount", storage.CounterToBytes(storage.Counter(0)))
@@ -106,8 +96,31 @@ func postMetrics(url string, metrics []model.Metric, client *resty.Client) error
 	}
 	if response.StatusCode() != http.StatusOK ||
 		!strings.Contains(response.Header().Get("Content-Type"), jsonHeader) {
-		return fmt.Errorf("failed to send metrics batch. statusCode %d, content-type %q",
-			response.StatusCode(), response.Header().Get("Content-Type"))
+		return fmt.Errorf("%w: statusCode %d, content-type %q",
+			errUnexpectedStatus, response.StatusCode(), response.Header().Get("Content-Type"))
 	}
 	return response.Body.Close()
+}
+
+func isRetriablePostError(err error) bool {
+	return err != nil && !errors.Is(err, errUnexpectedStatus)
+}
+
+func retryablePost(ctx context.Context, url string, batch []model.Metric, client *resty.Client) error {
+	err := postMetrics(url, batch, client)
+	for attempt, interval := range retryIntervals {
+		if !isRetriablePostError(err) {
+			break
+		}
+		// фиксируем каждый повтор: всплеск transient-ошибок с самовосстановлением
+		// иначе был бы невидим в логах
+		fmt.Printf("Retriable send error, retry %d/%d in %s: %s\n", attempt+1, len(retryIntervals), interval, err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(interval):
+		}
+		err = postMetrics(url, batch, client)
+	}
+	return err
 }

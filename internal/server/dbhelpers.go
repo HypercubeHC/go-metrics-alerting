@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
+	"go.uber.org/zap"
 
 	"github.com/HypercubeHC/go-metrics-alerting.git/internal/handler"
 	"github.com/HypercubeHC/go-metrics-alerting.git/internal/storage"
@@ -103,9 +105,12 @@ func isRetriableDBError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
-		return pgerrcode.IsConnectionException(pgErr.Code)
+		return pgerrcode.IsConnectionException(pgErr.Code) || pgerrcode.IsTransactionRollback(pgErr.Code)
 	}
 	var netErr net.Error
 	return errors.As(err, &netErr) ||
@@ -114,13 +119,18 @@ func isRetriableDBError(err error) bool {
 		errors.Is(err, io.ErrUnexpectedEOF)
 }
 
-func retryOnConnectionError(op func() error) error {
+func retryOnConnectionError(ctx context.Context, sugar *zap.SugaredLogger, op func() error) error {
 	err := op()
-	for _, interval := range retryIntervals {
+	for attempt, interval := range retryIntervals {
 		if !isRetriableDBError(err) {
 			return err
 		}
-		time.Sleep(interval)
+		sugar.Warnf("Retriable DB error, retry %d/%d in %s: %v", attempt+1, len(retryIntervals), interval, err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(interval):
+		}
 		err = op()
 	}
 	return err

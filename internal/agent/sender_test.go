@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,6 +44,13 @@ func shortenRetryIntervals(t *testing.T) {
 	t.Cleanup(func() { retryIntervals = original })
 }
 
+func dropConnection(w http.ResponseWriter) {
+	serverConnection, _, err := w.(http.Hijacker).Hijack()
+	if err == nil {
+		serverConnection.Close()
+	}
+}
+
 func createTestServer(collected *[][]model.Metric, contentType *string, requests *int, mx *sync.Mutex) *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body := r.Body
@@ -67,6 +75,27 @@ func createTestServer(collected *[][]model.Metric, contentType *string, requests
 		mx.Unlock()
 		w.Header().Set("Content-Type", jsonTestHeader)
 		w.WriteHeader(http.StatusOK)
+	}))
+}
+
+func createUnstableServer(failures int, backend *httptest.Server, attempts *atomic.Int32) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) <= int32(failures) {
+			dropConnection(w)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		request, _ := http.NewRequest(r.Method, backend.URL, bytes.NewReader(body))
+		request.Header = r.Header
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		defer response.Body.Close()
+		w.Header().Set("Content-Type", response.Header.Get("Content-Type"))
+		w.WriteHeader(response.StatusCode)
+		_, _ = io.Copy(w, response.Body)
 	}))
 }
 
@@ -129,14 +158,67 @@ func (s *SenderTestSuite) TestSendBatchWithEmptyBatch() {
 	assert.Equal(t, 0, requests)
 }
 
+func (s *SenderTestSuite) TestRetryablePostRetryTransportError() {
+	t := s.T()
+	shortenRetryIntervals(t)
+
+	var attempts atomic.Int32
+	droppingServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		dropConnection(w)
+	}))
+	defer droppingServer.Close()
+
+	batch := []model.Metric{{ID: "Alloc", MType: gauge, Value: new(float64)}}
+	err := retryablePost(context.Background(), droppingServer.URL, batch, s.client)
+	require.Error(t, err)
+	assert.Equal(t, int32(4), attempts.Load())
+}
+
+func (s *SenderTestSuite) TestRetryablePostNotRetryStatusError() {
+	t := s.T()
+	shortenRetryIntervals(t)
+
+	var attempts atomic.Int32
+	failingServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer failingServer.Close()
+
+	batch := []model.Metric{{ID: "Alloc", MType: gauge, Value: new(float64)}}
+	err := retryablePost(context.Background(), failingServer.URL, batch, s.client)
+	require.ErrorIs(t, err, errUnexpectedStatus)
+	assert.Equal(t, int32(1), attempts.Load())
+}
+
+func (s *SenderTestSuite) TestRetryablePostContextCancel() {
+	t := s.T()
+	shortenRetryIntervals(t)
+
+	var attempts atomic.Int32
+	droppingServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		dropConnection(w)
+	}))
+	defer droppingServer.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	batch := []model.Metric{{ID: "Alloc", MType: gauge, Value: new(float64)}}
+	err := retryablePost(ctx, droppingServer.URL, batch, s.client)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, int32(1), attempts.Load())
+}
+
 func (s *SenderTestSuite) TestCounterNotResetIfRequestFailed() {
 	t := s.T()
 	shortenRetryIntervals(t)
 
-	var requests int
+	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
-		w.WriteHeader(http.StatusInternalServerError)
+		requests.Add(1)
+		dropConnection(w)
 	}))
 	defer server.Close()
 
@@ -144,39 +226,17 @@ func (s *SenderTestSuite) TestCounterNotResetIfRequestFailed() {
 	storages[counter].Set("PollCount", storage.CounterToBytes(4))
 
 	require.Error(t, sendBatch(context.Background(), server.URL, storages, s.client))
-	assert.Equal(t, 4, requests)
+	assert.Equal(t, int32(4), requests.Load())
 	counter, ok := storages[counter].Get("PollCount")
 	assert.True(t, ok)
 	assert.Equal(t, storage.Counter(4), storage.BytesToCounter(counter))
-}
-
-func createUnstableServer(failures int, backend *httptest.Server, attempts *int) *httptest.Server {
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		*attempts++
-		if *attempts <= failures {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		body, _ := io.ReadAll(r.Body)
-		request, _ := http.NewRequest(r.Method, backend.URL, bytes.NewReader(body))
-		request.Header = r.Header
-		response, err := http.DefaultClient.Do(request)
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		defer response.Body.Close()
-		w.Header().Set("Content-Type", response.Header.Get("Content-Type"))
-		w.WriteHeader(response.StatusCode)
-		_, _ = io.Copy(w, response.Body)
-	}))
 }
 
 func (s *SenderTestSuite) TestSuccessRetryAfterServerRecovers() {
 	t := s.T()
 	shortenRetryIntervals(t)
 
-	var attempts int
+	var attempts atomic.Int32
 	var collected [][]model.Metric
 	var contentType string
 	var requests int
@@ -193,7 +253,7 @@ func (s *SenderTestSuite) TestSuccessRetryAfterServerRecovers() {
 	storages[counter].Set("PollCount", storage.CounterToBytes(5))
 
 	require.NoError(t, sendBatch(context.Background(), unstableTestServer.URL, storages, s.client))
-	assert.Equal(t, 3, attempts)
+	assert.Equal(t, int32(3), attempts.Load())
 
 	mx.Lock()
 	require.Len(t, collected, 1)

@@ -1,8 +1,11 @@
 package server
 
 import (
+	"context"
 	"database/sql/driver"
 	"errors"
+	"io"
+	"net"
 	"testing"
 	"time"
 
@@ -30,19 +33,49 @@ func TestIsRetriableDBError(t *testing.T) {
 			retriable: false,
 		},
 		{
-			name:      "Error connection failure",
+			name:      "Common error",
+			testErr:   errors.New("test error"),
+			retriable: false,
+		},
+		{
+			name:      "Context canceled",
+			testErr:   context.Canceled,
+			retriable: false,
+		},
+		{
+			name:      "Context deadline",
+			testErr:   context.DeadlineExceeded,
+			retriable: false,
+		},
+		{
+			name:      "Wrapped context deadline",
+			testErr:   errors.Join(errors.New("test error"), context.DeadlineExceeded),
+			retriable: false,
+		},
+		{
+			name:      "Error unique violation (Class 23)",
+			testErr:   &pgconn.PgError{Code: pgerrcode.UniqueViolation},
+			retriable: false,
+		},
+		{
+			name:      "Error connection failure (Class 08)",
 			testErr:   &pgconn.PgError{Code: pgerrcode.ConnectionFailure},
 			retriable: true,
 		},
 		{
-			name:      "Error connection exception",
+			name:      "Error connection exception (Class 08)",
 			testErr:   &pgconn.PgError{Code: pgerrcode.ConnectionException},
 			retriable: true,
 		},
 		{
-			name:      "Error unique violation",
-			testErr:   &pgconn.PgError{Code: pgerrcode.UniqueViolation},
-			retriable: false,
+			name:      "Error serialization failure (Class 40)",
+			testErr:   &pgconn.PgError{Code: pgerrcode.SerializationFailure},
+			retriable: true,
+		},
+		{
+			name:      "Error deadlock detected (Class 40)",
+			testErr:   &pgconn.PgError{Code: pgerrcode.DeadlockDetected},
+			retriable: true,
 		},
 		{
 			name:      "Error bad connection",
@@ -50,9 +83,29 @@ func TestIsRetriableDBError(t *testing.T) {
 			retriable: true,
 		},
 		{
-			name:      "Common error",
-			testErr:   errors.New("test error"),
-			retriable: false,
+			name:      "Error net.Error (DNS)",
+			testErr:   &net.DNSError{IsTimeout: true},
+			retriable: true,
+		},
+		{
+			name:      "Error net.Error (connection refused)",
+			testErr:   &net.OpError{Op: "dial", Err: errors.New("connection refused")},
+			retriable: true,
+		},
+		{
+			name:      "Error io.EOF",
+			testErr:   io.EOF,
+			retriable: true,
+		},
+		{
+			name:      "Error io.ErrUnexpectedEOF",
+			testErr:   io.ErrUnexpectedEOF,
+			retriable: true,
+		},
+		{
+			name:      "Wrapped io.ErrUnexpectedEOF",
+			testErr:   errors.Join(errors.New("read tcp"), io.ErrUnexpectedEOF),
+			retriable: true,
 		},
 	}
 	for _, test := range tests {
@@ -66,7 +119,7 @@ func TestRetryOnConnectionErrorSucceedsAfterRetries(t *testing.T) {
 	shortenRetryIntervals(t)
 
 	calls := 0
-	err := retryOnConnectionError(func() error {
+	err := retryOnConnectionError(context.Background(), testSugar(), func() error {
 		calls++
 		if calls < 3 {
 			return driver.ErrBadConn
@@ -81,7 +134,7 @@ func TestRetryOnConnectionErrorBadConnection(t *testing.T) {
 	shortenRetryIntervals(t)
 
 	calls := 0
-	err := retryOnConnectionError(func() error {
+	err := retryOnConnectionError(context.Background(), testSugar(), func() error {
 		calls++
 		return driver.ErrBadConn
 	})
@@ -89,12 +142,27 @@ func TestRetryOnConnectionErrorBadConnection(t *testing.T) {
 	assert.Equal(t, 4, calls)
 }
 
+func TestRetryOnConnectionErrorContextCancel(t *testing.T) {
+	shortenRetryIntervals(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	calls := 0
+	err := retryOnConnectionError(ctx, testSugar(), func() error {
+		calls++
+		return driver.ErrBadConn
+	})
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 1, calls)
+}
+
 func TestRetryOnConnectionErrorNonRetriableNoRetry(t *testing.T) {
 	shortenRetryIntervals(t)
 
 	calls := 0
 	testErr := errors.New("test error")
-	err := retryOnConnectionError(func() error {
+	err := retryOnConnectionError(context.Background(), testSugar(), func() error {
 		calls++
 		return testErr
 	})
