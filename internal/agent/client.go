@@ -2,10 +2,10 @@ package agent
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"time"
 
+	"go.uber.org/zap"
 	"resty.dev/v3"
 
 	"github.com/HypercubeHC/go-metrics-alerting.git/internal/config"
@@ -26,7 +26,15 @@ func createStorages() map[string]*storage.MemStorage[string, []byte] {
 
 func Run() {
 	conf := config.NewConfig(os.Args[1:])
-	fmt.Printf("Agent started.\nServer: %s.\nPolling interval: %d sec.\nReport interval: %d sec.\n",
+
+	logger, err := zap.NewProduction()
+	if err != nil {
+		panic(err)
+	}
+	sugar := logger.Sugar()
+	defer logger.Sync()
+
+	sugar.Infof("Agent started. Server: %s. Polling interval: %d sec. Report interval: %d sec.",
 		conf.URL, conf.Polling, conf.Report)
 
 	client := resty.New().SetTimeout(10 * time.Second)
@@ -34,7 +42,7 @@ func Run() {
 	storages := createStorages()
 
 	go getMetrics(ctx, time.Duration(conf.Polling)*time.Second, storages)
-	go sendMetrics(ctx, conf.URL, time.Duration(conf.Report)*time.Second, client, storages)
+	go sendMetrics(ctx, conf.URL, time.Duration(conf.Report)*time.Second, client, storages, sugar)
 
 	<-ctx.Done()
 }

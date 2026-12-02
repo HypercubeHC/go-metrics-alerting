@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"errors"
 
 	"go.uber.org/zap"
 )
@@ -101,7 +102,9 @@ func (ps *PostgresStorage) Iter(ctx context.Context, fn func(name string, val []
 		return rows.Err()
 	})
 	if err != nil {
-		ps.sugar.Errorf("Error with SELECT query: %v", err)
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			ps.sugar.Errorf("Error with SELECT query: %v", err)
+		}
 		return err
 	}
 

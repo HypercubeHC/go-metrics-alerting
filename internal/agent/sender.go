@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/HypercubeHC/go-metrics-alerting.git/internal/model"
 	"github.com/HypercubeHC/go-metrics-alerting.git/internal/storage"
 	"resty.dev/v3"
@@ -22,12 +24,14 @@ var (
 	errUnexpectedStatus = errors.New("unexpected response from server")
 )
 
-func sendBatch(ctx context.Context, url string, storages map[string]*storage.MemStorage[string, []byte], client *resty.Client) error {
+func sendBatch(ctx context.Context, url string, storages map[string]*storage.MemStorage[string, []byte],
+	client *resty.Client, sugar *zap.SugaredLogger) error {
+
 	batch := collectMetrics(ctx, storages)
 	if len(batch) == 0 {
 		return nil
 	}
-	if err := retryablePost(ctx, url, batch, client); err != nil {
+	if err := retryablePost(ctx, url, batch, client, sugar); err != nil {
 		return err
 	}
 	storages[counter].Set("PollCount", storage.CounterToBytes(storage.Counter(0)))
@@ -35,7 +39,7 @@ func sendBatch(ctx context.Context, url string, storages map[string]*storage.Mem
 }
 
 func sendMetrics(ctx context.Context, url string, timeInterval time.Duration, client *resty.Client,
-	storages map[string]*storage.MemStorage[string, []byte]) {
+	storages map[string]*storage.MemStorage[string, []byte], sugar *zap.SugaredLogger) {
 
 	timer := time.NewTicker(timeInterval)
 	defer timer.Stop()
@@ -49,8 +53,8 @@ func sendMetrics(ctx context.Context, url string, timeInterval time.Duration, cl
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			if err := sendBatch(ctx, url, storages, client); err != nil {
-				fmt.Printf("Failed to send metrics batch; %s\n", err)
+			if err := sendBatch(ctx, url, storages, client, sugar); err != nil {
+				sugar.Errorf("Failed to send metrics batch: %v", err)
 			}
 		}
 	}
@@ -99,20 +103,21 @@ func postMetrics(url string, metrics []model.Metric, client *resty.Client) error
 		return fmt.Errorf("%w: statusCode %d, content-type %q",
 			errUnexpectedStatus, response.StatusCode(), response.Header().Get("Content-Type"))
 	}
-	return response.Body.Close()
+	_ = response.Body.Close()
+	return nil
 }
 
 func isRetriablePostError(err error) bool {
 	return err != nil && !errors.Is(err, errUnexpectedStatus)
 }
 
-func retryablePost(ctx context.Context, url string, batch []model.Metric, client *resty.Client) error {
+func retryablePost(ctx context.Context, url string, batch []model.Metric, client *resty.Client, sugar *zap.SugaredLogger) error {
 	err := postMetrics(url, batch, client)
 	for attempt, interval := range retryIntervals {
 		if !isRetriablePostError(err) {
 			break
 		}
-		fmt.Printf("Retriable send error, retry %d/%d in %s: %s\n", attempt+1, len(retryIntervals), interval, err)
+		sugar.Warnf("Retriable send error, retry %d/%d in %s: %v", attempt+1, len(retryIntervals), interval, err)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"go.uber.org/zap"
 	"resty.dev/v3"
 
 	"github.com/HypercubeHC/go-metrics-alerting.git/internal/model"
@@ -35,6 +36,10 @@ func TestSenderTestSuite(t *testing.T) {
 
 func (s *SenderTestSuite) SetupTest() {
 	s.client = resty.New()
+}
+
+func testSugar() *zap.SugaredLogger {
+	return zap.NewNop().Sugar()
 }
 
 func shortenRetryIntervals(t *testing.T) {
@@ -111,7 +116,7 @@ func (s *SenderTestSuite) TestSendBatchWithGaugeAndCounter() {
 	storages := createStorages()
 	storages[gauge].Set("Alloc", storage.GaugeToBytes(storage.Gauge(0.9)))
 	storages[counter].Set("PollCount", storage.CounterToBytes(storage.Counter(7)))
-	require.NoError(t, sendBatch(context.Background(), server.URL, storages, s.client))
+	require.NoError(t, sendBatch(context.Background(), server.URL, storages, s.client, testSugar()))
 
 	allocValue := float64(0.9)
 	pollDelta := int64(7)
@@ -152,7 +157,7 @@ func (s *SenderTestSuite) TestSendBatchWithEmptyBatch() {
 	server := createTestServer(&collected, &contentType, &requests, &mx)
 	defer server.Close()
 
-	require.NoError(t, sendBatch(context.Background(), server.URL, createStorages(), s.client))
+	require.NoError(t, sendBatch(context.Background(), server.URL, createStorages(), s.client, testSugar()))
 	mx.Lock()
 	defer mx.Unlock()
 	assert.Equal(t, 0, requests)
@@ -170,7 +175,7 @@ func (s *SenderTestSuite) TestRetryablePostRetryTransportError() {
 	defer droppingServer.Close()
 
 	batch := []model.Metric{{ID: "Alloc", MType: gauge, Value: new(float64)}}
-	err := retryablePost(context.Background(), droppingServer.URL, batch, s.client)
+	err := retryablePost(context.Background(), droppingServer.URL, batch, s.client, testSugar())
 	require.Error(t, err)
 	assert.Equal(t, int32(4), attempts.Load())
 }
@@ -187,7 +192,7 @@ func (s *SenderTestSuite) TestRetryablePostNotRetryStatusError() {
 	defer failingServer.Close()
 
 	batch := []model.Metric{{ID: "Alloc", MType: gauge, Value: new(float64)}}
-	err := retryablePost(context.Background(), failingServer.URL, batch, s.client)
+	err := retryablePost(context.Background(), failingServer.URL, batch, s.client, testSugar())
 	require.ErrorIs(t, err, errUnexpectedStatus)
 	assert.Equal(t, int32(1), attempts.Load())
 }
@@ -206,7 +211,7 @@ func (s *SenderTestSuite) TestRetryablePostContextCancel() {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	batch := []model.Metric{{ID: "Alloc", MType: gauge, Value: new(float64)}}
-	err := retryablePost(ctx, droppingServer.URL, batch, s.client)
+	err := retryablePost(ctx, droppingServer.URL, batch, s.client, testSugar())
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, int32(1), attempts.Load())
 }
@@ -225,7 +230,7 @@ func (s *SenderTestSuite) TestCounterNotResetIfRequestFailed() {
 	storages := createStorages()
 	storages[counter].Set("PollCount", storage.CounterToBytes(4))
 
-	require.Error(t, sendBatch(context.Background(), server.URL, storages, s.client))
+	require.Error(t, sendBatch(context.Background(), server.URL, storages, s.client, testSugar()))
 	assert.Equal(t, int32(4), requests.Load())
 	counter, ok := storages[counter].Get("PollCount")
 	assert.True(t, ok)
@@ -252,7 +257,7 @@ func (s *SenderTestSuite) TestSuccessRetryAfterServerRecovers() {
 	storages[gauge].Set("Alloc", storage.GaugeToBytes(1.1))
 	storages[counter].Set("PollCount", storage.CounterToBytes(5))
 
-	require.NoError(t, sendBatch(context.Background(), unstableTestServer.URL, storages, s.client))
+	require.NoError(t, sendBatch(context.Background(), unstableTestServer.URL, storages, s.client, testSugar()))
 	assert.Equal(t, int32(3), attempts.Load())
 
 	mx.Lock()
