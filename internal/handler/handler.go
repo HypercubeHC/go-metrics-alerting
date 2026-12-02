@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -22,6 +23,7 @@ var (
 	defaultHeader = "text/plain; charset=utf-8"
 	htmlHeader    = "text/html; charset=utf-8"
 	jsonHeader    = "application/json"
+	pingTimeout   = 5
 )
 
 type Repository interface {
@@ -32,6 +34,10 @@ type Repository interface {
 	Iter(ctx context.Context, fn func(name string, val []byte) error) error
 	Size() int
 	Delete(name string)
+}
+
+type Pinger interface {
+	PingContext(ctx context.Context) error
 }
 
 // all metrics on "ADDRESS:PORT/"
@@ -118,6 +124,50 @@ func UpdatePostHandler(gaugeStorage Repository, counterStorage Repository) func(
 
 		responseWriter.WriteHeader(http.StatusOK)
 		json.NewEncoder(responseWriter).Encode(metric)
+	}
+}
+
+func MetricsBatchUpdatePostHandler(gaugeStorage Repository, counterStorage Repository) func(http.ResponseWriter, *http.Request) {
+	return func(responseWriter http.ResponseWriter, request *http.Request) {
+		responseWriter.Header().Set("Content-Type", jsonHeader)
+
+		if request.Body == nil {
+			responseWriter.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var metrics []model.Metric
+		if err := json.NewDecoder(request.Body).Decode(&metrics); err != nil {
+			responseWriter.WriteHeader(http.StatusBadRequest)
+			return
+		}
+
+		for _, metric := range metrics {
+			valid := metric.ID != "" &&
+				(metric.MType == GaugeType && metric.Value != nil ||
+					metric.MType == CounterType && metric.Delta != nil)
+			if !valid {
+				responseWriter.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		}
+
+		for i, metric := range metrics {
+			switch metric.MType {
+			case GaugeType:
+				gaugeStorage.Set(metric.ID, storage.GaugeToBytes(storage.Gauge(*metric.Value)))
+			case CounterType:
+				sum, overflow := addCounter(counterStorage, metric.ID, storage.Counter(*metric.Delta))
+				if overflow {
+					responseWriter.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				sumInt := int64(sum)
+				metrics[i].Delta = &sumInt
+			}
+		}
+
+		responseWriter.WriteHeader(http.StatusOK)
+		json.NewEncoder(responseWriter).Encode(metrics)
 	}
 }
 
@@ -222,6 +272,22 @@ func BadRequestPostHandler() func(http.ResponseWriter, *http.Request) {
 	return func(responseWriter http.ResponseWriter, request *http.Request) {
 		responseWriter.Header().Set("Content-Type", defaultHeader)
 		responseWriter.WriteHeader(http.StatusBadRequest)
+	}
+}
+
+func PingDatabaseGetHandler(db Pinger) func(http.ResponseWriter, *http.Request) {
+	return func(responseWriter http.ResponseWriter, request *http.Request) {
+		if db == nil {
+			responseWriter.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		ctx, cancel := context.WithTimeout(request.Context(), time.Duration(pingTimeout)*time.Second)
+		defer cancel()
+		if err := db.PingContext(ctx); err != nil {
+			responseWriter.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		responseWriter.WriteHeader(http.StatusOK)
 	}
 }
 

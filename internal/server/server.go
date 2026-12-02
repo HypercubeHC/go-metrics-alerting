@@ -11,10 +11,6 @@ import (
 	"time"
 
 	"go.uber.org/zap"
-
-	"github.com/HypercubeHC/go-metrics-alerting.git/internal/config"
-	"github.com/HypercubeHC/go-metrics-alerting.git/internal/handler"
-	"github.com/HypercubeHC/go-metrics-alerting.git/internal/storage"
 )
 
 func Run(serverHTTP *http.Server, url string) {
@@ -44,29 +40,4 @@ func NewLogger() (*zap.Logger, *zap.SugaredLogger) {
 		panic(err)
 	}
 	return logger, logger.Sugar()
-}
-
-func SetupStorages(conf *config.ServerConfig, sugar *zap.SugaredLogger) (gauge, counter handler.Repository, saver *FileSaver) {
-	gaugeStorage, counterStorage := storage.New[string, []byte](), storage.New[string, []byte]()
-	gauge, counter = gaugeStorage, counterStorage
-
-	if conf.FileStoragePath == "" {
-		return gauge, counter, nil
-	}
-
-	saver = NewFileSaver(conf.FileStoragePath, gaugeStorage, counterStorage)
-	if conf.Restore {
-		if err := saver.Load(); err != nil {
-			sugar.Errorf("Failed to restore metrics from %s: %v", conf.FileStoragePath, err)
-		}
-	}
-
-	if conf.StoreInterval == 0 {
-		syncSave := func() { SaveMetrics(saver, sugar, "") }
-		gauge = NewFileStorage(gaugeStorage, syncSave)
-		counter = NewFileStorage(counterStorage, syncSave)
-	} else {
-		go RunStoreTicker(saver, conf.StoreInterval, sugar)
-	}
-	return gauge, counter, saver
 }

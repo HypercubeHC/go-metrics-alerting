@@ -1,6 +1,8 @@
 package storage
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -97,4 +99,69 @@ func TestMemStorageKeys(t *testing.T) {
 
 	assert.ElementsMatch(t, []string{"test1", "test2"}, memStorage.Keys())
 	assert.Empty(t, New[string, int]().Keys())
+}
+
+func TestMemStorageCounterUpdate(t *testing.T) {
+	memStorage := New[string, Counter]()
+	memStorage.Set("PollCount", 1)
+	memStorage.Update("PollCount", func(prev Counter) Counter { return prev + 2 })
+
+	val, ok := memStorage.Get("PollCount")
+	require.True(t, ok)
+	assert.Equal(t, Counter(3), val)
+}
+
+func TestMemStorageGaugeUpdate(t *testing.T) {
+	memStorage := New[string, Gauge]()
+	memStorage.Set("Alloc", 1.3)
+	memStorage.Set("Alloc", 2.2)
+
+	val, ok := memStorage.Get("Alloc")
+	require.True(t, ok)
+	assert.Equal(t, Gauge(2.2), val)
+}
+
+func TestMemStorageIter(t *testing.T) {
+	memStorage := New[string, int]()
+	testData := map[string]int{"test1": 1, "test2": 2, "test3": 3, "test4": 4}
+	for name, val := range testData {
+		memStorage.Set(name, val)
+	}
+
+	actualData := make(map[string]int)
+	err := memStorage.Iter(context.Background(), func(name string, val int) error {
+		actualData[name] = val
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, testData, actualData)
+}
+
+func TestMemStorageIterFnError(t *testing.T) {
+	memStorage := New[string, int]()
+	testData := map[string]int{"test1": 1, "test2": 2, "test3": 3, "test4": 4}
+	for name, val := range testData {
+		memStorage.Set(name, val)
+	}
+
+	testErr := errors.New("stop")
+	calls := 0
+	err := memStorage.Iter(context.Background(), func(name string, val int) error {
+		calls++
+		return testErr
+	})
+	assert.ErrorIs(t, err, testErr)
+	assert.Equal(t, 1, calls)
+}
+
+func TestMemStorageIterCancelledContext(t *testing.T) {
+	memStorage := New[string, int]()
+	testData := map[string]int{"test1": 1, "test2": 2, "test3": 3, "test4": 4}
+	for name, val := range testData {
+		memStorage.Set(name, val)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := memStorage.Iter(ctx, func(name string, val int) error { return nil })
+	assert.ErrorIs(t, err, context.Canceled)
 }
