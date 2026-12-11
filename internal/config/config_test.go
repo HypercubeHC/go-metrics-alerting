@@ -14,6 +14,7 @@ var (
 	fileStoragePathVarName   = "FILE_STORAGE_PATH"
 	restoreVarName           = "RESTORE"
 	databaseDSNVarName       = "DATABASE_DSN"
+	keyVarName               = "KEY"
 	defaulTestURL            = "localhost:8080"
 	defaultTestReport        = 10
 	defaultTestPolling       = 2
@@ -21,10 +22,12 @@ var (
 )
 
 func TestNewConfigDefaults(t *testing.T) {
+	t.Setenv(keyVarName, "")
 	testConfig := NewConfig(nil)
 	assert.Equal(t, defaulTestURL, testConfig.URL)
 	assert.Equal(t, defaultTestReport, testConfig.Report)
 	assert.Equal(t, defaultTestPolling, testConfig.Polling)
+	assert.Empty(t, testConfig.Key)
 }
 
 func clearServerEnv(t *testing.T) {
@@ -34,6 +37,7 @@ func clearServerEnv(t *testing.T) {
 	t.Setenv(fileStoragePathVarName, "")
 	t.Setenv(restoreVarName, "")
 	t.Setenv(databaseDSNVarName, "")
+	t.Setenv(keyVarName, "")
 }
 
 func TestNewServerConfigDefaults(t *testing.T) {
@@ -44,28 +48,81 @@ func TestNewServerConfigDefaults(t *testing.T) {
 	assert.Equal(t, defaultFileStoragePath, testConfig.FileStoragePath)
 	assert.True(t, testConfig.Restore)
 	assert.Empty(t, testConfig.DatabaseDSN)
+	assert.Empty(t, testConfig.Key)
 }
 
 func TestNewConfigFlags(t *testing.T) {
 	clearServerEnv(t)
 	testConfig := NewConfig([]string{
-		"-a=localhost:1234", "-r=12", "-p=5",
+		"-a=localhost:1234",
+		"-r=12",
+		"-p=5",
+		"-k=test-secret-key",
 	})
 	assert.Equal(t, "localhost:1234", testConfig.URL)
 	assert.Equal(t, 12, testConfig.Report)
 	assert.Equal(t, 5, testConfig.Polling)
+	assert.Equal(t, "test-secret-key", testConfig.Key)
 }
 
 func TestNewServerConfigFlags(t *testing.T) {
 	clearServerEnv(t)
 	testConfig := NewServerConfig([]string{
-		"-a=localhost:3333", "-i=15", "-f=/tmp/flag.json", "-r=false", "-d=postgres://flag-dsn",
+		"-a=localhost:3333",
+		"-i=15",
+		"-f=/tmp/flag.json",
+		"-r=false",
+		"-d=postgres://flag-dsn",
+		"-k=test-secret-key",
 	})
 	assert.Equal(t, "localhost:3333", testConfig.URL)
 	assert.Equal(t, 15, testConfig.StoreInterval)
 	assert.Equal(t, "/tmp/flag.json", testConfig.FileStoragePath)
 	assert.False(t, testConfig.Restore)
 	assert.Equal(t, "postgres://flag-dsn", testConfig.DatabaseDSN)
+	assert.Equal(t, "test-secret-key", testConfig.Key)
+}
+
+func TestAgentEnvValuePriority(t *testing.T) {
+	t.Setenv(addressVarName, "localhost:9191")
+	t.Setenv(reportVarName, "30")
+	t.Setenv(pollingVarName, "7")
+	t.Setenv(keyVarName, "test-secret-key")
+
+	agentConfig := NewConfig([]string{
+		"-a=localhost:1234",
+		"-r=12",
+		"-p=5",
+		"-k=flag-test-secret-key",
+	})
+	assert.Equal(t, "localhost:9090", agentConfig.URL)
+	assert.Equal(t, 30, agentConfig.Report)
+	assert.Equal(t, 7, agentConfig.Polling)
+	assert.Equal(t, "test-secret-key", agentConfig.Key)
+}
+
+func TestServerEnvValuePriority(t *testing.T) {
+	t.Setenv(addressVarName, "localhost:9080")
+	t.Setenv(storeIntervalVarName, "60")
+	t.Setenv(fileStoragePathVarName, "/tmp/env-metrics.json")
+	t.Setenv(restoreVarName, "false")
+	t.Setenv(databaseDSNVarName, "postgres://env-dsn")
+	t.Setenv(keyVarName, "test-secret-key")
+
+	serverConfig := NewServerConfig([]string{
+		"-a=localhost:1234",
+		"-i=15",
+		"-f=/tmp/flag.json",
+		"-r=true",
+		"-d=postgres://flag-dsn",
+		"-k=flag-test-secret-key",
+	})
+	assert.Equal(t, "localhost:9090", serverConfig.URL)
+	assert.Equal(t, 60, serverConfig.StoreInterval)
+	assert.Equal(t, "/tmp/env-metrics.json", serverConfig.FileStoragePath)
+	assert.False(t, serverConfig.Restore)
+	assert.Equal(t, "postgres://env-dsn", serverConfig.DatabaseDSN)
+	assert.Equal(t, "test-secret-key", serverConfig.Key)
 }
 
 func TestSetVars(t *testing.T) {
@@ -113,10 +170,11 @@ func TestSetVars(t *testing.T) {
 			t.Setenv(reportVarName, test.reportENV)
 			t.Setenv(pollingVarName, test.pollingENV)
 
-			url, report, polling := setVars(test.urlFlag, test.reportFlag, test.pollingFlag)
+			url, report, polling, key := setVars(test.urlFlag, test.reportFlag, test.pollingFlag, "")
 			assert.Equal(t, test.expectedURL, url)
 			assert.Equal(t, test.expectedReport, report)
 			assert.Equal(t, test.expectedPolling, polling)
+			assert.Empty(t, key)
 		})
 	}
 }
@@ -213,13 +271,14 @@ func TestSetServerVars(t *testing.T) {
 			t.Setenv(restoreVarName, test.restoreENV)
 			t.Setenv(databaseDSNVarName, test.databaseDSNENV)
 
-			url, interval, filePath, restore, dsn := setServerVars(
-				test.urlFlag, test.storeIntervalFlag, test.fileStoragePathFlag, test.restoreFlag, test.databaseDSNFlag)
+			url, interval, filePath, restore, dsn, key := setServerVars(
+				test.urlFlag, test.storeIntervalFlag, test.fileStoragePathFlag, test.restoreFlag, test.databaseDSNFlag, "")
 			assert.Equal(t, test.expectedURL, url)
 			assert.Equal(t, test.expectedInterval, interval)
 			assert.Equal(t, test.expectedFilePath, filePath)
 			assert.Equal(t, test.expectedRestore, restore)
 			assert.Equal(t, test.expectedDatabaseDSN, dsn)
+			assert.Empty(t, key)
 		})
 	}
 }

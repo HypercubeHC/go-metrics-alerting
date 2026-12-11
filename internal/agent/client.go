@@ -42,7 +42,7 @@ func Run() {
 	storages := createStorages()
 
 	go getMetrics(ctx, time.Duration(conf.Polling)*time.Second, storages)
-	go sendMetrics(ctx, conf.URL, time.Duration(conf.Report)*time.Second, client, storages, sugar)
+	go sendMetrics(ctx, conf.URL, conf.Key, time.Duration(conf.Report)*time.Second, client, storages, sugar)
 
 	<-ctx.Done()
 }
