@@ -95,7 +95,7 @@ func TestAgentEnvValuePriority(t *testing.T) {
 		"-p=5",
 		"-k=flag-test-secret-key",
 	})
-	assert.Equal(t, "localhost:9090", agentConfig.URL)
+	assert.Equal(t, "localhost:9191", agentConfig.URL)
 	assert.Equal(t, 30, agentConfig.Report)
 	assert.Equal(t, 7, agentConfig.Polling)
 	assert.Equal(t, "test-secret-key", agentConfig.Key)
@@ -117,7 +117,7 @@ func TestServerEnvValuePriority(t *testing.T) {
 		"-d=postgres://flag-dsn",
 		"-k=flag-test-secret-key",
 	})
-	assert.Equal(t, "localhost:9090", serverConfig.URL)
+	assert.Equal(t, "localhost:9080", serverConfig.URL)
 	assert.Equal(t, 60, serverConfig.StoreInterval)
 	assert.Equal(t, "/tmp/env-metrics.json", serverConfig.FileStoragePath)
 	assert.False(t, serverConfig.Restore)
