@@ -13,6 +13,7 @@ const (
 	defaultReport          = 10
 	defaultStoreInterval   = 300
 	defaultFileStoragePath = "/tmp/metrics.json"
+	defaultDatabaseDSN     = ""
 )
 
 type Config struct {
@@ -26,6 +27,7 @@ type ServerConfig struct {
 	StoreInterval   int
 	FileStoragePath string
 	Restore         bool
+	DatabaseDSN     string
 }
 
 func NewConfig(args []string) *Config {
@@ -40,14 +42,15 @@ func NewConfig(args []string) *Config {
 }
 
 func NewServerConfig(args []string) *ServerConfig {
-	urlFlag, intervalFlag, filePathFlag, restoreFlag := parseServerFlags(args)
-	url, interval, filePath, restore := setServerVars(urlFlag, intervalFlag, filePathFlag, restoreFlag)
+	urlFlag, intervalFlag, filePathFlag, restoreFlag, databaseDSNFlag := parseServerFlags(args)
+	url, interval, filePath, restore, databaseDSN := setServerVars(urlFlag, intervalFlag, filePathFlag, restoreFlag, databaseDSNFlag)
 
 	return &ServerConfig{
 		URL:             url,
 		StoreInterval:   interval,
 		FileStoragePath: filePath,
 		Restore:         restore,
+		DatabaseDSN:     databaseDSN,
 	}
 }
 
@@ -60,14 +63,15 @@ func parseFlags(args []string) (url string, report int, polling int) {
 	return *urlFlag, *reportFlag, *pollingFlag
 }
 
-func parseServerFlags(args []string) (url string, interval int, filePath string, restore bool) {
+func parseServerFlags(args []string) (url string, interval int, filePath string, restore bool, databaseDSN string) {
 	flags := flag.NewFlagSet("server", flag.ExitOnError)
 	urlFlag := flags.String("a", defaultURL, "Server address and port")
 	intervalFlag := flags.Int("i", defaultStoreInterval, "Store interval")
 	filePathFlag := flags.String("f", defaultFileStoragePath, "File storage path")
 	restoreFlag := flags.Bool("r", true, "Restore metrics from file")
+	databaseDSNFlag := flags.String("d", defaultDatabaseDSN, "DB connection")
 	flags.Parse(args)
-	return *urlFlag, *intervalFlag, *filePathFlag, *restoreFlag
+	return *urlFlag, *intervalFlag, *filePathFlag, *restoreFlag, *databaseDSNFlag
 }
 
 func setVars(url string, report int, polling int) (string, int, int) {
@@ -102,11 +106,12 @@ func setVars(url string, report int, polling int) (string, int, int) {
 	return address, reportInterval, pollInterval
 }
 
-func setServerVars(url string, interval int, filePath string, restore bool) (string, int, string, bool) {
+func setServerVars(url string, interval int, filePath string, restore bool, databaseDSN string) (string, int, string, bool, string) {
 	address := url
 	storeInterval := interval
 	fileStoragePath := filePath
 	restoreMetrics := restore
+	dbDSN := databaseDSN
 
 	if addressENV := os.Getenv("ADDRESS"); addressENV != "" {
 		address = addressENV
@@ -129,8 +134,12 @@ func setServerVars(url string, interval int, filePath string, restore bool) (str
 		}
 	}
 
+	if databaseDSNENV := os.Getenv("DATABASE_DSN"); databaseDSNENV != "" {
+		dbDSN = databaseDSNENV
+	}
+
 	if storeInterval < 0 {
 		storeInterval = defaultStoreInterval
 	}
-	return address, storeInterval, fileStoragePath, restoreMetrics
+	return address, storeInterval, fileStoragePath, restoreMetrics, dbDSN
 }

@@ -5,10 +5,13 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
+
+	"go.uber.org/zap"
 
 	"github.com/HypercubeHC/go-metrics-alerting.git/internal/model"
 	"github.com/HypercubeHC/go-metrics-alerting.git/internal/storage"
@@ -16,11 +19,27 @@ import (
 )
 
 var (
-	jsonHeader = "application/json"
+	jsonHeader          = "application/json"
+	retryIntervals      = []time.Duration{time.Second, 3 * time.Second, 5 * time.Second}
+	errUnexpectedStatus = errors.New("unexpected response from server")
 )
 
+func sendBatch(ctx context.Context, url string, storages map[string]*storage.MemStorage[string, []byte],
+	client *resty.Client, sugar *zap.SugaredLogger) error {
+
+	batch := collectMetrics(ctx, storages)
+	if len(batch) == 0 {
+		return nil
+	}
+	if err := retryablePost(ctx, url, batch, client, sugar); err != nil {
+		return err
+	}
+	storages[counter].Set("PollCount", storage.CounterToBytes(storage.Counter(0)))
+	return nil
+}
+
 func sendMetrics(ctx context.Context, url string, timeInterval time.Duration, client *resty.Client,
-	storages map[string]*storage.MemStorage[string, []byte]) {
+	storages map[string]*storage.MemStorage[string, []byte], sugar *zap.SugaredLogger) {
 
 	timer := time.NewTicker(timeInterval)
 	defer timer.Stop()
@@ -34,21 +53,30 @@ func sendMetrics(ctx context.Context, url string, timeInterval time.Duration, cl
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			for name := range storages {
-				switch name {
-				case gauge:
-					sendGauge(ctx, url, storages[name], client)
-				case counter:
-					sendCounter(ctx, url, storages[name], client)
-				default:
-				}
+			if err := sendBatch(ctx, url, storages, client, sugar); err != nil {
+				sugar.Errorf("Failed to send metrics batch: %v", err)
 			}
 		}
 	}
 }
 
-func postMetric(url string, metric model.Metric, client *resty.Client) error {
-	body, err := json.Marshal(metric)
+func collectMetrics(ctx context.Context, storages map[string]*storage.MemStorage[string, []byte]) []model.Metric {
+	var batch []model.Metric
+	_ = storages[gauge].Iter(ctx, func(name string, val []byte) error {
+		value := float64(storage.BytesToGauge(val))
+		batch = append(batch, model.Metric{ID: name, MType: gauge, Value: &value})
+		return nil
+	})
+	_ = storages[counter].Iter(ctx, func(name string, val []byte) error {
+		delta := int64(storage.BytesToCounter(val))
+		batch = append(batch, model.Metric{ID: name, MType: counter, Delta: &delta})
+		return nil
+	})
+	return batch
+}
+
+func postMetrics(url string, metrics []model.Metric, client *resty.Client) error {
+	body, err := json.Marshal(metrics)
 	if err != nil {
 		return err
 	}
@@ -66,38 +94,36 @@ func postMetric(url string, metric model.Metric, client *resty.Client) error {
 		SetHeader("Content-Type", jsonHeader).
 		SetHeader("Content-Encoding", "gzip").
 		SetBody(compressed.Bytes()).
-		Post(url + "/update")
+		Post(url + "/updates/")
 	if err != nil {
 		return err
 	}
 	if response.StatusCode() != http.StatusOK ||
 		!strings.Contains(response.Header().Get("Content-Type"), jsonHeader) {
-		return fmt.Errorf("failed to send metric. statusCode %d, content-type %q",
-			response.StatusCode(), response.Header().Get("Content-Type"))
+		return fmt.Errorf("%w: statusCode %d, content-type %q",
+			errUnexpectedStatus, response.StatusCode(), response.Header().Get("Content-Type"))
 	}
-	return response.Body.Close()
+	_ = response.Body.Close()
+	return nil
 }
 
-func sendGauge(ctx context.Context, url string, gaugeStorage *storage.MemStorage[string, []byte], client *resty.Client) {
-	err := gaugeStorage.Iter(ctx, func(name string, val []byte) error {
-		value := float64(storage.BytesToGauge(val))
-		gaugeMetric := model.Metric{ID: name, MType: gauge, Value: &value}
-		return postMetric(url, gaugeMetric, client)
-	})
-	if err != nil {
-		fmt.Printf("Failed to send gauge metric; %s\n", err)
-	}
+func isRetriablePostError(err error) bool {
+	return err != nil && !errors.Is(err, errUnexpectedStatus)
 }
 
-func sendCounter(ctx context.Context, url string, counterStorage *storage.MemStorage[string, []byte], client *resty.Client) {
-	err := counterStorage.Iter(ctx, func(name string, val []byte) error {
-		delta := int64(storage.BytesToCounter(val))
-		counterMetric := model.Metric{ID: name, MType: counter, Delta: &delta}
-		return postMetric(url, counterMetric, client)
-	})
-	if err != nil {
-		fmt.Printf("Failed to send counter metric; %s\n", err)
-		return
+func retryablePost(ctx context.Context, url string, batch []model.Metric, client *resty.Client, sugar *zap.SugaredLogger) error {
+	err := postMetrics(url, batch, client)
+	for attempt, interval := range retryIntervals {
+		if !isRetriablePostError(err) {
+			break
+		}
+		sugar.Warnf("Retriable send error, retry %d/%d in %s: %v", attempt+1, len(retryIntervals), interval, err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(interval):
+		}
+		err = postMetrics(url, batch, client)
 	}
-	counterStorage.Set("PollCount", storage.CounterToBytes(storage.Counter(0)))
+	return err
 }
