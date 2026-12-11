@@ -13,6 +13,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/HypercubeHC/go-metrics-alerting.git/internal/middleware"
 	"github.com/HypercubeHC/go-metrics-alerting.git/internal/model"
 	"github.com/HypercubeHC/go-metrics-alerting.git/internal/storage"
 	"resty.dev/v3"
@@ -24,21 +25,21 @@ var (
 	errUnexpectedStatus = errors.New("unexpected response from server")
 )
 
-func sendBatch(ctx context.Context, url string, storages map[string]*storage.MemStorage[string, []byte],
+func sendBatch(ctx context.Context, url, key string, storages map[string]*storage.MemStorage[string, []byte],
 	client *resty.Client, sugar *zap.SugaredLogger) error {
 
 	batch := collectMetrics(ctx, storages)
 	if len(batch) == 0 {
 		return nil
 	}
-	if err := retryablePost(ctx, url, batch, client, sugar); err != nil {
+	if err := retryablePost(ctx, url, key, batch, client, sugar); err != nil {
 		return err
 	}
 	storages[counter].Set("PollCount", storage.CounterToBytes(storage.Counter(0)))
 	return nil
 }
 
-func sendMetrics(ctx context.Context, url string, timeInterval time.Duration, client *resty.Client,
+func sendMetrics(ctx context.Context, url, key string, timeInterval time.Duration, client *resty.Client,
 	storages map[string]*storage.MemStorage[string, []byte], sugar *zap.SugaredLogger) {
 
 	timer := time.NewTicker(timeInterval)
@@ -53,7 +54,7 @@ func sendMetrics(ctx context.Context, url string, timeInterval time.Duration, cl
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			if err := sendBatch(ctx, url, storages, client, sugar); err != nil {
+			if err := sendBatch(ctx, url, key, storages, client, sugar); err != nil {
 				sugar.Errorf("Failed to send metrics batch: %v", err)
 			}
 		}
@@ -75,7 +76,7 @@ func collectMetrics(ctx context.Context, storages map[string]*storage.MemStorage
 	return batch
 }
 
-func postMetrics(url string, metrics []model.Metric, client *resty.Client) error {
+func postMetrics(url, key string, metrics []model.Metric, client *resty.Client) error {
 	body, err := json.Marshal(metrics)
 	if err != nil {
 		return err
@@ -90,11 +91,14 @@ func postMetrics(url string, metrics []model.Metric, client *resty.Client) error
 		return err
 	}
 
-	response, err := client.R().
+	request := client.R().
 		SetHeader("Content-Type", jsonHeader).
 		SetHeader("Content-Encoding", "gzip").
-		SetBody(compressed.Bytes()).
-		Post(url + "/updates/")
+		SetBody(compressed.Bytes())
+	if key != "" {
+		request.SetHeader(middleware.HashSHA256Header, middleware.HashSHA256(compressed.Bytes(), key))
+	}
+	response, err := request.Post(url + "/updates/")
 	if err != nil {
 		return err
 	}
@@ -111,8 +115,8 @@ func isRetriablePostError(err error) bool {
 	return err != nil && !errors.Is(err, errUnexpectedStatus)
 }
 
-func retryablePost(ctx context.Context, url string, batch []model.Metric, client *resty.Client, sugar *zap.SugaredLogger) error {
-	err := postMetrics(url, batch, client)
+func retryablePost(ctx context.Context, url, key string, batch []model.Metric, client *resty.Client, sugar *zap.SugaredLogger) error {
+	err := postMetrics(url, key, batch, client)
 	for attempt, interval := range retryIntervals {
 		if !isRetriablePostError(err) {
 			break
@@ -123,7 +127,7 @@ func retryablePost(ctx context.Context, url string, batch []model.Metric, client
 			return ctx.Err()
 		case <-time.After(interval):
 		}
-		err = postMetrics(url, batch, client)
+		err = postMetrics(url, key, batch, client)
 	}
 	return err
 }
