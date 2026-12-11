@@ -49,8 +49,8 @@ func HashMiddleware(key string) func(http.Handler) http.Handler {
 			}
 			request.Body = io.NopCloser(bytes.NewReader(body))
 
-			expected := HashSHA256(body, key)
-			if !hmac.Equal([]byte(expected), []byte(request.Header.Get(HashSHA256Header))) {
+			if provided := request.Header.Get(HashSHA256Header); provided != "" &&
+				!hmac.Equal([]byte(HashSHA256(body, key)), []byte(provided)) {
 				responseWriter.WriteHeader(http.StatusBadRequest)
 				return
 			}

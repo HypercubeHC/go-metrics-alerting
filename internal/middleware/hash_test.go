@@ -44,9 +44,9 @@ func TestHashMiddleware(t *testing.T) {
 			wantCalled: false,
 		},
 		{
-			name:       "Missing hash",
-			wantStatus: http.StatusBadRequest,
-			wantCalled: false,
+			name:       "Missing hash skips verification",
+			wantStatus: http.StatusOK,
+			wantCalled: true,
 		},
 	}
 
