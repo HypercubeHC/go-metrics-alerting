@@ -34,15 +34,34 @@ func Run() {
 	sugar := logger.Sugar()
 	defer logger.Sync()
 
-	sugar.Infof("Agent started. Server: %s. Polling interval: %d sec. Report interval: %d sec.",
-		conf.URL, conf.Polling, conf.Report)
+	sugar.Infof("Agent started. Server: %s. Polling interval: %d sec. Report interval: %d sec. Rate limit: %d.",
+		conf.URL, conf.Polling, conf.Report, conf.RateLimit)
 
 	client := resty.New().SetTimeout(10 * time.Second)
 	ctx := context.Background()
 	storages := createStorages()
 
-	go getMetrics(ctx, time.Duration(conf.Polling)*time.Second, storages)
-	go sendMetrics(ctx, conf.URL, conf.Key, time.Duration(conf.Report)*time.Second, client, storages, sugar)
+	go getMetrics(
+		ctx,
+		time.Duration(conf.Polling)*time.Second,
+		storages,
+	)
+	go getSystemMetrics(
+		ctx,
+		time.Duration(conf.Polling)*time.Second,
+		storages[gauge],
+		sugar,
+	)
+	go sendMetrics(
+		ctx,
+		conf.URL,
+		conf.Key,
+		conf.RateLimit,
+		time.Duration(conf.Report)*time.Second,
+		client,
+		storages,
+		sugar,
+	)
 
 	<-ctx.Done()
 }

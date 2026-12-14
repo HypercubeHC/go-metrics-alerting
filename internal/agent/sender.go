@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -39,7 +40,8 @@ func sendBatch(ctx context.Context, url, key string, storages map[string]*storag
 	return nil
 }
 
-func sendMetrics(ctx context.Context, url, key string, timeInterval time.Duration, client *resty.Client,
+func sendMetrics(ctx context.Context, url, key string,
+	rateLimit int, timeInterval time.Duration, client *resty.Client,
 	storages map[string]*storage.MemStorage[string, []byte], sugar *zap.SugaredLogger) {
 
 	timer := time.NewTicker(timeInterval)
@@ -49,13 +51,36 @@ func sendMetrics(ctx context.Context, url, key string, timeInterval time.Duratio
 		url = "http://" + url
 	}
 
+	jobs := make(chan struct{}, rateLimit)
+	var workers sync.WaitGroup
+	for range rateLimit {
+		workers.Go(func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-jobs:
+					if err := sendBatch(ctx, url, key, storages, client, sugar); err != nil {
+						sugar.Errorf("Failed to send metrics batch: %v", err)
+					}
+				}
+			}
+		})
+	}
+	defer func() {
+		close(jobs)
+		workers.Wait()
+	}()
+
 	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			if err := sendBatch(ctx, url, key, storages, client, sugar); err != nil {
-				sugar.Errorf("Failed to send metrics batch: %v", err)
+			select {
+			case jobs <- struct{}{}:
+			case <-ctx.Done():
+				return
 			}
 		}
 	}

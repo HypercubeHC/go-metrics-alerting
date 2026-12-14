@@ -11,16 +11,18 @@ const (
 	defaultURL             = "localhost:8080"
 	defaultPolling         = 2
 	defaultReport          = 10
+	defaultRateLimit       = 1
 	defaultStoreInterval   = 300
 	defaultFileStoragePath = "/tmp/metrics.json"
 	defaultDatabaseDSN     = ""
 )
 
 type Config struct {
-	URL     string
-	Report  int
-	Polling int
-	Key     string
+	URL       string
+	Report    int
+	Polling   int
+	Key       string
+	RateLimit int
 }
 
 type ServerConfig struct {
@@ -33,14 +35,15 @@ type ServerConfig struct {
 }
 
 func NewConfig(args []string) *Config {
-	urlFlag, reportFlag, pollingFlag, keyFlag := parseFlags(args)
-	url, report, polling, key := setVars(urlFlag, reportFlag, pollingFlag, keyFlag)
+	urlFlag, reportFlag, pollingFlag, keyFlag, rateLimitFlag := parseFlags(args)
+	url, report, polling, key, rateLimit := setVars(urlFlag, reportFlag, pollingFlag, keyFlag, rateLimitFlag)
 
 	return &Config{
-		URL:     url,
-		Report:  report,
-		Polling: polling,
-		Key:     key,
+		URL:       url,
+		Report:    report,
+		Polling:   polling,
+		Key:       key,
+		RateLimit: rateLimit,
 	}
 }
 
@@ -58,14 +61,15 @@ func NewServerConfig(args []string) *ServerConfig {
 	}
 }
 
-func parseFlags(args []string) (url string, report int, polling int, key string) {
+func parseFlags(args []string) (url string, report int, polling int, key string, rateLimit int) {
 	flags := flag.NewFlagSet("agent", flag.ExitOnError)
 	urlFlag := flags.String("a", defaultURL, "Server address and port")
 	reportFlag := flags.Int("r", defaultReport, "Report interval")
 	pollingFlag := flags.Int("p", defaultPolling, "Polling interval")
 	keyFlag := flags.String("k", "", "SHA256 hashing key")
+	rateLimitFlag := flags.Int("l", defaultRateLimit, "Max concurrent outgoing requests")
 	flags.Parse(args)
-	return *urlFlag, *reportFlag, *pollingFlag, *keyFlag
+	return *urlFlag, *reportFlag, *pollingFlag, *keyFlag, *rateLimitFlag
 }
 
 func parseServerFlags(args []string) (url string, interval int, filePath string, restore bool, databaseDSN string, key string) {
@@ -80,10 +84,11 @@ func parseServerFlags(args []string) (url string, interval int, filePath string,
 	return *urlFlag, *intervalFlag, *filePathFlag, *restoreFlag, *databaseDSNFlag, *keyFlag
 }
 
-func setVars(url string, report int, polling int, key string) (string, int, int, string) {
+func setVars(url string, report int, polling int, key string, rate int) (string, int, int, string, int) {
 	address := url
 	reportInterval := report
 	pollInterval := polling
+	rateLimit := rate
 
 	if addressENV := os.Getenv("ADDRESS"); addressENV != "" {
 		address = addressENV
@@ -105,6 +110,13 @@ func setVars(url string, report int, polling int, key string) (string, int, int,
 	if keyENV := os.Getenv("KEY"); keyENV != "" {
 		key = keyENV
 	}
+	if rateLimitENV := os.Getenv("RATE_LIMIT"); rateLimitENV != "" {
+		if rateLimitIntENV, err := strconv.Atoi(rateLimitENV); err == nil {
+			rateLimit = rateLimitIntENV
+		} else {
+			fmt.Printf("Incorrect RATE_LIMIT=%q from ENV, instead using flag value %d\n", rateLimitENV, rateLimit)
+		}
+	}
 
 	if reportInterval <= 0 {
 		reportInterval = defaultReport
@@ -112,7 +124,10 @@ func setVars(url string, report int, polling int, key string) (string, int, int,
 	if pollInterval <= 0 {
 		pollInterval = defaultPolling
 	}
-	return address, reportInterval, pollInterval, key
+	if rateLimit <= 0 {
+		rateLimit = defaultRateLimit
+	}
+	return address, reportInterval, pollInterval, key, rateLimit
 }
 
 func setServerVars(url string, interval int, filePath string, restore bool, databaseDSN string, key string) (string, int, string, bool, string, string) {

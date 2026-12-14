@@ -15,19 +15,23 @@ var (
 	restoreVarName           = "RESTORE"
 	databaseDSNVarName       = "DATABASE_DSN"
 	keyVarName               = "KEY"
+	rateLimitVarName         = "RATE_LIMIT"
 	defaulTestURL            = "localhost:8080"
 	defaultTestReport        = 10
 	defaultTestPolling       = 2
 	defaultTestStoreInterval = 300
+	defaultTestRateLimit     = 1
 )
 
 func TestNewConfigDefaults(t *testing.T) {
 	t.Setenv(keyVarName, "")
+	t.Setenv(rateLimitVarName, "")
 	testConfig := NewConfig(nil)
 	assert.Equal(t, defaulTestURL, testConfig.URL)
 	assert.Equal(t, defaultTestReport, testConfig.Report)
 	assert.Equal(t, defaultTestPolling, testConfig.Polling)
 	assert.Empty(t, testConfig.Key)
+	assert.Equal(t, defaultTestRateLimit, testConfig.RateLimit)
 }
 
 func clearServerEnv(t *testing.T) {
@@ -38,6 +42,7 @@ func clearServerEnv(t *testing.T) {
 	t.Setenv(restoreVarName, "")
 	t.Setenv(databaseDSNVarName, "")
 	t.Setenv(keyVarName, "")
+	t.Setenv(rateLimitVarName, "")
 }
 
 func TestNewServerConfigDefaults(t *testing.T) {
@@ -58,11 +63,13 @@ func TestNewConfigFlags(t *testing.T) {
 		"-r=12",
 		"-p=5",
 		"-k=test-secret-key",
+		"-l=4",
 	})
 	assert.Equal(t, "localhost:1234", testConfig.URL)
 	assert.Equal(t, 12, testConfig.Report)
 	assert.Equal(t, 5, testConfig.Polling)
 	assert.Equal(t, "test-secret-key", testConfig.Key)
+	assert.Equal(t, 4, testConfig.RateLimit)
 }
 
 func TestNewServerConfigFlags(t *testing.T) {
@@ -88,17 +95,20 @@ func TestAgentEnvValuePriority(t *testing.T) {
 	t.Setenv(reportVarName, "30")
 	t.Setenv(pollingVarName, "7")
 	t.Setenv(keyVarName, "test-secret-key")
+	t.Setenv(rateLimitVarName, "6")
 
 	agentConfig := NewConfig([]string{
 		"-a=localhost:1234",
 		"-r=12",
 		"-p=5",
 		"-k=flag-test-secret-key",
+		"-l=2",
 	})
 	assert.Equal(t, "localhost:9191", agentConfig.URL)
 	assert.Equal(t, 30, agentConfig.Report)
 	assert.Equal(t, 7, agentConfig.Polling)
 	assert.Equal(t, "test-secret-key", agentConfig.Key)
+	assert.Equal(t, 6, agentConfig.RateLimit)
 }
 
 func TestServerEnvValuePriority(t *testing.T) {
@@ -127,40 +137,46 @@ func TestServerEnvValuePriority(t *testing.T) {
 
 func TestSetVars(t *testing.T) {
 	tests := []struct {
-		name            string
-		addressENV      string
-		reportENV       string
-		pollingENV      string
-		urlFlag         string
-		reportFlag      int
-		pollingFlag     int
-		expectedURL     string
-		expectedReport  int
-		expectedPolling int
+		name              string
+		addressENV        string
+		reportENV         string
+		pollingENV        string
+		rateLimitENV      string
+		urlFlag           string
+		reportFlag        int
+		pollingFlag       int
+		expectedURL       string
+		expectedReport    int
+		expectedPolling   int
+		expectedRateLimit int
 	}{
 		{
-			name:            "Piority for values from ENV",
-			addressENV:      "localhost:1111",
-			reportENV:       "15",
-			pollingENV:      "6",
-			urlFlag:         defaulTestURL,
-			reportFlag:      defaultTestReport,
-			pollingFlag:     defaultTestPolling,
-			expectedURL:     "localhost:1111",
-			expectedReport:  15,
-			expectedPolling: 6,
+			name:              "Piority for values from ENV",
+			addressENV:        "localhost:1111",
+			reportENV:         "15",
+			pollingENV:        "6",
+			urlFlag:           defaulTestURL,
+			reportFlag:        defaultTestReport,
+			pollingFlag:       defaultTestPolling,
+			rateLimitENV:      "3",
+			expectedURL:       "localhost:1111",
+			expectedReport:    15,
+			expectedPolling:   6,
+			expectedRateLimit: 3,
 		},
 		{
-			name:            "Priority for values from flags if from ENV incorrect",
-			reportENV:       "test",
-			pollingENV:      "test",
-			addressENV:      "",
-			urlFlag:         defaulTestURL,
-			reportFlag:      defaultTestReport,
-			pollingFlag:     defaultTestPolling,
-			expectedURL:     defaulTestURL,
-			expectedReport:  defaultTestReport,
-			expectedPolling: defaultTestPolling,
+			name:              "Priority for values from flags if from ENV incorrect",
+			reportENV:         "test",
+			pollingENV:        "test",
+			rateLimitENV:      "0",
+			addressENV:        "",
+			urlFlag:           defaulTestURL,
+			reportFlag:        defaultTestReport,
+			pollingFlag:       defaultTestPolling,
+			expectedURL:       defaulTestURL,
+			expectedReport:    defaultTestReport,
+			expectedPolling:   defaultTestPolling,
+			expectedRateLimit: defaultTestRateLimit,
 		},
 	}
 
@@ -169,12 +185,14 @@ func TestSetVars(t *testing.T) {
 			t.Setenv(addressVarName, test.addressENV)
 			t.Setenv(reportVarName, test.reportENV)
 			t.Setenv(pollingVarName, test.pollingENV)
+			t.Setenv(rateLimitVarName, test.rateLimitENV)
 
-			url, report, polling, key := setVars(test.urlFlag, test.reportFlag, test.pollingFlag, "")
+			url, report, polling, key, rateLimit := setVars(test.urlFlag, test.reportFlag, test.pollingFlag, "", defaultTestRateLimit)
 			assert.Equal(t, test.expectedURL, url)
 			assert.Equal(t, test.expectedReport, report)
 			assert.Equal(t, test.expectedPolling, polling)
 			assert.Empty(t, key)
+			assert.Equal(t, test.expectedRateLimit, rateLimit)
 		})
 	}
 }

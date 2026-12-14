@@ -300,3 +300,89 @@ func (s *SenderTestSuite) TestSendBatchSetHashSHA256Header() {
 	require.NoError(t, sendBatch(context.Background(), server.URL, "", storages, s.client, testSugar()))
 	assert.Empty(t, actualHash)
 }
+
+func (s *SenderTestSuite) TestSendMetricsLimitConcurrentRequests() {
+	t := s.T()
+	var active, maxActive atomic.Int32
+	arrivals := make(chan struct{}, 2)
+	responseGate := make(chan struct{})
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		current := active.Add(1)
+		for {
+			peak := maxActive.Load()
+			if current <= peak || maxActive.CompareAndSwap(peak, current) {
+				break
+			}
+		}
+		arrivals <- struct{}{}
+		<-responseGate
+		active.Add(-1)
+		w.Header().Set("Content-Type", jsonTestHeader)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	storages := createStorages()
+	storages[gauge].Set("Alloc", storage.GaugeToBytes(1.2))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sendMetrics(ctx, server.URL, "", 2, time.Millisecond, s.client, storages, testSugar())
+	}()
+
+	for range 2 {
+		select {
+		case <-arrivals:
+		case <-time.After(time.Second):
+			t.Fatal("workers did not start concurrent requests")
+		}
+	}
+	close(responseGate)
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("sendMetrics did not stop after context cancel")
+	}
+	assert.Equal(t, int32(2), maxActive.Load())
+}
+
+func (s *SenderTestSuite) TestSendMetricsStopWithContextCancel() {
+	t := s.T()
+	arrivals := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arrivals <- struct{}{}
+		w.Header().Set("Content-Type", jsonTestHeader)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	storages := createStorages()
+	storages[gauge].Set("Alloc", storage.GaugeToBytes(0.8))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sendMetrics(ctx, server.URL, "", 1, time.Millisecond, s.client, storages, testSugar())
+	}()
+
+	select {
+	case <-arrivals:
+	case <-time.After(time.Second):
+		t.Fatal("worker did not send request")
+	}
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("sendMetrics did not stop after context cancellation")
+	}
+}
