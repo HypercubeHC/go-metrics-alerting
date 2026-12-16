@@ -17,17 +17,17 @@ type hashResponseWriter struct {
 	statusCode int
 }
 
-func (responseWriter *hashResponseWriter) WriteHeader(code int) {
-	if responseWriter.statusCode == 0 {
-		responseWriter.statusCode = code
+func (rw *hashResponseWriter) WriteHeader(code int) {
+	if rw.statusCode == 0 {
+		rw.statusCode = code
 	}
 }
 
-func (responseWriter *hashResponseWriter) Write(data []byte) (int, error) {
-	if responseWriter.statusCode == 0 {
-		responseWriter.statusCode = http.StatusOK
+func (rw *hashResponseWriter) Write(data []byte) (int, error) {
+	if rw.statusCode == 0 {
+		rw.statusCode = http.StatusOK
 	}
-	return responseWriter.body.Write(data)
+	return rw.body.Write(data)
 }
 
 func HashSHA256(data []byte, key string) string {

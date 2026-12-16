@@ -214,7 +214,7 @@ func (s *SenderTestSuite) TestRetryablePostContextCancel() {
 	batch := []model.Metric{{ID: "Alloc", MType: gauge, Value: new(float64)}}
 	err := retryablePost(ctx, droppingServer.URL, "", batch, s.client, testSugar())
 	assert.ErrorIs(t, err, context.Canceled)
-	assert.Equal(t, int32(1), attempts.Load())
+	assert.Equal(t, int32(0), attempts.Load())
 }
 
 func (s *SenderTestSuite) TestCounterNotResetIfRequestFailed() {
@@ -315,7 +315,10 @@ func (s *SenderTestSuite) TestSendMetricsLimitConcurrentRequests() {
 				break
 			}
 		}
-		arrivals <- struct{}{}
+		select {
+		case arrivals <- struct{}{}:
+		default:
+		}
 		<-responseGate
 		active.Add(-1)
 		w.Header().Set("Content-Type", jsonTestHeader)
@@ -356,7 +359,10 @@ func (s *SenderTestSuite) TestSendMetricsStopWithContextCancel() {
 	t := s.T()
 	arrivals := make(chan struct{}, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		arrivals <- struct{}{}
+		select {
+		case arrivals <- struct{}{}:
+		default:
+		}
 		w.Header().Set("Content-Type", jsonTestHeader)
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -384,5 +390,117 @@ func (s *SenderTestSuite) TestSendMetricsStopWithContextCancel() {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("sendMetrics did not stop after context cancellation")
+	}
+}
+
+func (s *SenderTestSuite) TestSendBatchConcurrentCountsPolls() {
+	t := s.T()
+	var requests atomic.Int32
+	firstArrivals := make(chan struct{})
+	secondArrivals := make(chan struct{})
+	deltas := make(chan int64, 4)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reader, err := gzip.NewReader(r.Body)
+		require.NoError(t, err)
+		defer reader.Close()
+		var batch []model.Metric
+		require.NoError(t, json.NewDecoder(reader).Decode(&batch))
+		for _, metric := range batch {
+			if metric.ID == "PollCount" && metric.Delta != nil {
+				deltas <- *metric.Delta
+			}
+		}
+		if n := requests.Add(1); n == 1 {
+			close(firstArrivals)
+			<-secondArrivals
+		} else if n == 2 {
+			close(secondArrivals)
+		}
+		w.Header().Set("Content-Type", jsonTestHeader)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	storages := createStorages()
+	storages[gauge].Set("Alloc", storage.GaugeToBytes(1.1))
+	storages[counter].Set("PollCount", storage.CounterToBytes(7))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sendMetrics(ctx, server.URL, "", 2, 10*time.Millisecond, s.client, storages, testSugar())
+	}()
+
+	select {
+	case <-firstArrivals:
+	case <-time.After(time.Second):
+		t.Fatal("first request not arrived")
+	}
+	for range 3 {
+		getCounterMetrics(storages[counter])
+	}
+
+	var totalSent int64
+	for range 2 {
+		select {
+		case delta := <-deltas:
+			totalSent += delta
+		case <-time.After(time.Second):
+			t.Fatal("expected two PollCount deltas")
+		}
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("sendMetrics is not finished")
+	}
+	remaining, _ := storages[counter].Get("PollCount")
+	t.Logf(
+		"server deltas sum = %d, remaining PollCount = %d, actual polls = 10",
+		totalSent, storage.BytesToCounter(remaining))
+	assert.Equal(t, int64(10), totalSent)
+}
+
+func (s *SenderTestSuite) TestSendMetricsCancelRequestWithoutResponse() {
+	t := s.T()
+	s.client.SetTimeout(5 * time.Second)
+	arrivals := make(chan struct{}, 1)
+
+	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, request *http.Request) {
+		_, _ = io.Copy(io.Discard, request.Body)
+		select {
+		case arrivals <- struct{}{}:
+		default:
+		}
+		<-request.Context().Done()
+	}))
+	defer server.Close()
+
+	storages := createStorages()
+	storages[gauge].Set("Alloc", storage.GaugeToBytes(1))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sendMetrics(ctx, server.URL, "", 1, time.Millisecond, s.client, storages, testSugar())
+	}()
+
+	select {
+	case <-arrivals:
+	case <-time.After(time.Second):
+		t.Fatal("request not reached server")
+	}
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("unanswered request is not canceled before client timeout")
 	}
 }

@@ -26,17 +26,22 @@ var (
 	errUnexpectedStatus = errors.New("unexpected response from server")
 )
 
+type batchJob struct {
+	metrics   []model.Metric
+	pollCount storage.Counter
+}
+
 func sendBatch(ctx context.Context, url, key string, storages map[string]*storage.MemStorage[string, []byte],
 	client *resty.Client, sugar *zap.SugaredLogger) error {
 
-	batch := collectMetrics(ctx, storages)
+	batch, pollCount := collectMetrics(ctx, storages)
 	if len(batch) == 0 {
 		return nil
 	}
 	if err := retryablePost(ctx, url, key, batch, client, sugar); err != nil {
+		restorePollCount(storages[counter], pollCount)
 		return err
 	}
-	storages[counter].Set("PollCount", storage.CounterToBytes(storage.Counter(0)))
 	return nil
 }
 
@@ -51,7 +56,7 @@ func sendMetrics(ctx context.Context, url, key string,
 		url = "http://" + url
 	}
 
-	jobs := make(chan struct{}, rateLimit)
+	jobs := make(chan batchJob, rateLimit)
 	var workers sync.WaitGroup
 	for range rateLimit {
 		workers.Go(func() {
@@ -59,8 +64,9 @@ func sendMetrics(ctx context.Context, url, key string,
 				select {
 				case <-ctx.Done():
 					return
-				case <-jobs:
-					if err := sendBatch(ctx, url, key, storages, client, sugar); err != nil {
+				case job := <-jobs:
+					if err := retryablePost(ctx, url, key, job.metrics, client, sugar); err != nil {
+						restorePollCount(storages[counter], job.pollCount)
 						sugar.Errorf("Failed to send metrics batch: %v", err)
 					}
 				}
@@ -77,31 +83,41 @@ func sendMetrics(ctx context.Context, url, key string,
 		case <-ctx.Done():
 			return
 		case <-timer.C:
+			batch, pollCount := collectMetrics(ctx, storages)
+			if len(batch) == 0 {
+				continue
+			}
 			select {
-			case jobs <- struct{}{}:
+			case jobs <- batchJob{metrics: batch, pollCount: pollCount}:
 			case <-ctx.Done():
+				restorePollCount(storages[counter], pollCount)
 				return
 			}
 		}
 	}
 }
 
-func collectMetrics(ctx context.Context, storages map[string]*storage.MemStorage[string, []byte]) []model.Metric {
+func collectMetrics(ctx context.Context, storages map[string]*storage.MemStorage[string, []byte]) ([]model.Metric, storage.Counter) {
 	var batch []model.Metric
 	_ = storages[gauge].Iter(ctx, func(name string, val []byte) error {
 		value := float64(storage.BytesToGauge(val))
 		batch = append(batch, model.Metric{ID: name, MType: gauge, Value: &value})
 		return nil
 	})
-	_ = storages[counter].Iter(ctx, func(name string, val []byte) error {
-		delta := int64(storage.BytesToCounter(val))
-		batch = append(batch, model.Metric{ID: name, MType: counter, Delta: &delta})
-		return nil
-	})
-	return batch
+
+	var pollCount storage.Counter
+	if _, ok := storages[counter].Get("PollCount"); ok {
+		storages[counter].Update("PollCount", func(prev []byte) []byte {
+			pollCount = storage.BytesToCounter(prev)
+			return storage.CounterToBytes(0)
+		})
+		delta := int64(pollCount)
+		batch = append(batch, model.Metric{ID: "PollCount", MType: counter, Delta: &delta})
+	}
+	return batch, pollCount
 }
 
-func postMetrics(url, key string, metrics []model.Metric, client *resty.Client) error {
+func postMetrics(ctx context.Context, url, key string, metrics []model.Metric, client *resty.Client) error {
 	body, err := json.Marshal(metrics)
 	if err != nil {
 		return err
@@ -117,6 +133,7 @@ func postMetrics(url, key string, metrics []model.Metric, client *resty.Client) 
 	}
 
 	request := client.R().
+		SetContext(ctx).
 		SetHeader("Content-Type", jsonHeader).
 		SetHeader("Content-Encoding", "gzip").
 		SetBody(compressed.Bytes())
@@ -137,11 +154,14 @@ func postMetrics(url, key string, metrics []model.Metric, client *resty.Client) 
 }
 
 func isRetriablePostError(err error) bool {
-	return err != nil && !errors.Is(err, errUnexpectedStatus)
+	return err != nil && !errors.Is(err, errUnexpectedStatus) && !errors.Is(err, context.Canceled)
 }
 
 func retryablePost(ctx context.Context, url, key string, batch []model.Metric, client *resty.Client, sugar *zap.SugaredLogger) error {
-	err := postMetrics(url, key, batch, client)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := postMetrics(ctx, url, key, batch, client)
 	for attempt, interval := range retryIntervals {
 		if !isRetriablePostError(err) {
 			break
@@ -152,7 +172,15 @@ func retryablePost(ctx context.Context, url, key string, batch []model.Metric, c
 			return ctx.Err()
 		case <-time.After(interval):
 		}
-		err = postMetrics(url, key, batch, client)
+		err = postMetrics(ctx, url, key, batch, client)
 	}
 	return err
+}
+
+func restorePollCount(counterStorage *storage.MemStorage[string, []byte], pollCount storage.Counter) {
+	if pollCount > 0 {
+		counterStorage.Update("PollCount", func(prev []byte) []byte {
+			return storage.CounterToBytes(storage.BytesToCounter(prev) + pollCount)
+		})
+	}
 }
