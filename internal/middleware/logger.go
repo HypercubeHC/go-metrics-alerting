@@ -13,17 +13,17 @@ type responseWriter struct {
 	responseSize int
 }
 
-func (resWriter *responseWriter) WriteHeader(code int) {
-	resWriter.statusCode = code
-	resWriter.ResponseWriter.WriteHeader(code)
+func (rw *responseWriter) WriteHeader(code int) {
+	rw.statusCode = code
+	rw.ResponseWriter.WriteHeader(code)
 }
 
-func (resWriter *responseWriter) Write(bytesToWrite []byte) (int, error) {
-	if resWriter.statusCode == 0 {
-		resWriter.statusCode = http.StatusOK
+func (rw *responseWriter) Write(bytesToWrite []byte) (int, error) {
+	if rw.statusCode == 0 {
+		rw.statusCode = http.StatusOK
 	}
-	size, err := resWriter.ResponseWriter.Write(bytesToWrite)
-	resWriter.responseSize += size
+	size, err := rw.ResponseWriter.Write(bytesToWrite)
+	rw.responseSize += size
 	return size, err
 }
 

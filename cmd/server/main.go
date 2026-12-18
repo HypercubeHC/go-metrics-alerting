@@ -24,8 +24,10 @@ func main() {
 	serverHTTP := &http.Server{
 		Addr: conf.URL,
 		Handler: middleware.LogMiddleware(sugar)(
-			middleware.CompressMiddleware(
-				router.NewRouter(gaugeStorage, counterStorage, db),
+			middleware.HashMiddleware(conf.Key)(
+				middleware.CompressMiddleware(
+					router.NewRouter(gaugeStorage, counterStorage, db),
+				),
 			),
 		),
 	}
